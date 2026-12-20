@@ -1,0 +1,94 @@
+{
+  "name": "pogoro",
+  "version": "0.4.0",
+  "description": "Node SDK for Pogoro: run commands and JavaScript functions on remote CPUs and GPUs with one call.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "homepage": "https://pogoro.net",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Pogoro-dev-1/pogoro-sdk-node.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Pogoro-dev-1/pogoro-sdk-node/issues"
+  },
+  "main": "./dist/cjs/index.cjs",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "workerd": {
+        "types": "./src/index.d.ts",
+        "default": "./src/index.js"
+      },
+      "edge-light": {
+        "types": "./src/index.d.ts",
+        "default": "./src/index.js"
+      },
+      "worker": {
+        "types": "./src/index.d.ts",
+        "default": "./src/index.js"
+      },
+      "browser": {
+        "types": "./src/index.d.ts",
+        "default": "./src/index.js"
+      },
+      "import": {
+        "types": "./src/index.d.ts",
+        "node": "./src/node.js",
+        "default": "./src/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.cts",
+        "default": "./dist/cjs/index.cjs"
+      }
+    },
+    "./runtimes": {
+      "import": {
+        "types": "./src/runtimes.d.ts",
+        "default": "./src/runtimes.js"
+      },
+      "require": {
+        "types": "./dist/cjs/runtimes.d.cts",
+        "default": "./dist/cjs/runtimes.cjs"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "dist",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test test/*.test.js",
+    "test:bun": "bun test test/",
+    "test:deno": "deno test --allow-all --no-check test/",
+    "test:types": "tsc -p test/types"
+  },
+  "keywords": [
+    "pogoro",
+    "pgr",
+    "jobs",
+    "compute",
+    "gpu",
+    "serverless"
+  ],
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "typescript": "7.0.2"
+  },
+  "module": "./src/node.js",
+  "peerDependencies": {
+    "esbuild": ">=0.17"
+  },
+  "peerDependenciesMeta": {
+    "esbuild": {
+      "optional": true
+    }
+  }
+}

@@ -1,2 +1,597 @@
-# pogoro-sdk-node
-SDK for Node to access the Pogoro compute marketplace
+# pogoro (Node)
+
+The Node SDK for Pogoro. Run a command or a JavaScript function on a remote CPU
+or GPU with one call: no image to pick, no container to build, no polling loop
+to write. Zero dependencies, TypeScript types included, `import` and `require`
+both work. Node 18 or newer, Bun, Deno and edge runtimes.
+
+```sh
+npm install pogoro
+```
+
+## Where it runs
+
+```js
+import { Client } from "pogoro";          // ESM
+const { Client } = require("pogoro");     // CommonJS
+```
+
+| Runtime | `import` | `require` | Reads local files |
+| --- | --- | --- | --- |
+| Node.js 18 or newer | yes | yes | yes |
+| Bun | yes | yes | yes |
+| Deno (`npm:pogoro`) | yes | yes | yes |
+| Cloudflare Workers, Vercel Edge | yes | | no |
+
+The core uses only `fetch`, Web Crypto and `AbortSignal`, so it loads anywhere
+they exist. Reading local files needs Node, Bun or Deno: the CLI's saved sign-in,
+`runFile`, `uploads`, and `cudaLibs.detect` with paths. Relayed transfer
+(`transport: "relay"`) needs Node's `tls` and `crypto`: tested on Node and Bun. In an edge runtime pass the key
+yourself (`new Client({ token: env.PGR_API_KEY })`); `runFile` there throws a
+clear error. The CommonJS and ESM builds are separate copies, so load the
+package one way in a program if you compare errors with `instanceof`.
+
+## Sign in
+
+Create an API key on your account page (`https://pogoro.net/account`) and set it:
+
+```sh
+export PGR_API_KEY=<your API key>
+```
+
+`new Client()` with no arguments then works. It looks, in order, at:
+
+- **Server:** the `baseUrl` you pass, `PGR_SERVER`, the server of your CLI
+  sign-in, then `https://pogoro.net`.
+- **Key:** the `token` you pass, `PGR_API_KEY`, `PGR_TOKEN`, then the key the
+  CLI saved at sign-in, but only for the server that sign-in belongs to.
+
+Plain
+`http://` is refused except to this machine, because the key goes with every
+request (`allowInsecure: true` for a test server). The key is kept out of
+`console.log` and `JSON.stringify` of the client. `await c.whoami()` checks it.
+
+## Run a command
+
+```js
+import { invoke } from "pogoro";
+
+const r = await invoke("node -e 'console.log(6 * 7)'");
+console.log(r.output);    // "42\n"
+console.log(r.exitCode);  // 0
+console.log(r.costUsd);   // what the run cost, in US dollars
+r.raiseForStatus();       // throws JobFailed unless it succeeded
+```
+
+`r.json()` parses the output as JSON: the whole output, else its last line that
+is not empty, so a program can log first and print its answer last. It throws
+`JobFailed` unless the job succeeded. In TypeScript, `r.json<Score>()` types the
+answer (it is not checked at run time).
+
+`invoke` submits the job, streams its logs, waits and returns a `Result`.
+`run` submits and returns the job at once. A string runs with `sh -c`; an
+array runs as it is. Other options are the job's settings (`cpu`, `ram_mb`,
+`env`, `timeout_s`, `secrets`, `jobClass`, ...).
+
+```js
+import { Client } from "pogoro";
+
+const c = new Client();
+const job = await c.run(["python", "train.py"], { runtime: "pytorch", env: { EPOCHS: "3" } });
+for await (const chunk of c.logs(job.id)) process.stdout.write(chunk.text);
+console.log((await c.wait(job.id)).status);
+```
+
+## Runtimes
+
+Pick a runtime instead of an image. Every runtime is a pinned public image.
+
+| runtime       | image                                            | notes |
+|---------------|--------------------------------------------------|-------|
+| `node`        | `node:22-slim`                                   | the default |
+| `python`      | `python:3.13-slim`                               | |
+| `python-3.12` | `python:3.12-slim`                               | |
+| `python-3.13` | `python:3.13-slim`                               | |
+| `datascience` | `python:3.13-slim`                               | installs NumPy, pandas, SciPy, scikit-learn, Matplotlib at start |
+| `ubuntu`      | `ubuntu:24.04`                                   | |
+| `cuda`        | `nvidia/cuda:12.6.3-runtime-ubuntu24.04`         | GPU (`gpu.s`) |
+| `pytorch`     | `pytorch/pytorch:2.14.1-cuda12.6-cudnn9-runtime` | GPU (`gpu.s`); torch and NumPy included |
+| `pytorch-cpu` | `pytorch/pytorch:2.14.1-cuda12.6-cudnn9-runtime` | the same image on CPUs; used when GPU code runs on CPUs |
+
+```js
+await invoke("nvidia-smi", { gpu: true });                          // cuda runtime, gpu.s
+await invoke("python train.py", { runtime: "pytorch", gpu: "m" });  // gpu.m
+await invoke("node app.js", { packages: ["lodash@4"] });
+await invoke("python fit.py", { runtime: "python", packages: ["numpy"] });
+await invoke("my-tool --x", { image: "ghcr.io/me/tool:1.2" });      // your own image
+```
+
+- **Packages** are installed from npm (or PyPI) when the job starts, under `/`
+  so every script finds them. The job then gets network access to that
+  registry only, plus any `egress_allow` hosts you list. Each entry is one
+  package with an optional version; anything starting with `-` is refused.
+  With your own image, pass `installer: "npm"` or `"pip"`.
+- **GPU jobs** run with no network at all, so `run` installs their (pip)
+  packages first, in a short setup job on CPUs that the GPU job waits for
+  (`job.setupJob`); the next GPU job with the same packages and image skips
+  it. Use the `pytorch` runtime (it has torch and NumPy) or your own image with
+  Python; the `cuda` runtime has no Python and takes no packages. Packages for
+  a GPU job may take up to 512 MiB packed; past that, build an image with them.
+- `gpu: true` means `gpu.s`; `"m"` and `"l"` ask for bigger GPUs. A GPU job
+  takes its size from its class, so `cpu` and `ram_mb` are refused with it.
+- The coordinator checks every image for known critical vulnerabilities and
+  refuses one that fails; the error says why.
+
+`c.prepare(...)` shows what `run` would send without sending it.
+
+## Run a JavaScript function remotely
+
+```js
+import { remote } from "pogoro";
+
+const add = remote((a, b) => a + b);
+console.log(await add(2, 3));     // 5, computed on a remote host
+console.log(add.local(2, 3));     // 5, here
+
+const sum = remote(async (xs) => {
+  const _ = (await import("lodash")).default;
+  return _.sum(xs);
+}, { packages: ["lodash@4"], cpu: 2 });
+```
+
+- The function is shipped as its source text, so it cannot use variables from
+  outside its own body: import what it needs inside it. Methods, classes and
+  built-in or bound functions are refused.
+- Arguments and the return value must be JSON (`undefined` comes back as
+  `null`). A thrown error comes back as a `RemoteError` with code
+  `remote_exception`; a value that is not JSON gives `result_not_json`; a job
+  that ends without a result gives `result_missing`.
+- The result travels in the job's log, so keep it small; use artifacts for
+  large data.
+- Options are the `invoke` options, plus `client`.
+- In TypeScript the remote function keeps the function's types:
+  `remote((a: number, b: number) => a + b)` is
+  `(a: number, b: number) => Promise<number>`.
+
+## Run a local file
+
+```js
+import { invokeFile } from "pogoro";
+
+const r = await invokeFile("score.ts", { args: ["--fast"], cpu: 4, packages: ["lodash@4"] });
+console.log(r.output);
+```
+
+`runFile` (returns the job) and `invokeFile` (waits, returns the Result) run a
+`.js`, `.mjs`, `.cjs`, `.ts`, `.mts` or `.cts` file with Node on Linux:
+
+- The file and the local files it imports are bundled into one file with
+  [esbuild](https://esbuild.github.io), which also strips TypeScript. esbuild is
+  an optional peer dependency: `npm install --save-dev esbuild`.
+- Packages it imports are not bundled: list them in `packages` and the job
+  installs them.
+- Without esbuild, a file that imports no other local file still runs, and
+  TypeScript is stripped by the runtime where it can (Node 22.13 or newer, Deno,
+  Bun). A file with local imports then throws `PogoroError` code
+  `bundler_missing`.
+- The bundle is uploaded once, as an artifact named by its content, and the job
+  gets it as an input; it may be at most 256 MiB. The input carries its `size`
+  and `sha256`, so where Pogoro checks inputs the host runs the job only on
+  exactly those bytes (otherwise it fails `input_digest_mismatch`, unbilled).
+- `args` follow the file on the command line. Other options are `run`'s
+  (`gpuEnabled`, `cpu`, `env`, ...); the runtime is `node` unless you name one.
+  `esbuild` passes the module yourself, or `false` to send the file as it is.
+
+**Your code and arguments run on third-party hosts.** Do not pass credentials as
+arguments; store them as project secrets.
+
+## Files for the job
+
+```js
+const job = await c.run("python fit.py /work/data.csv", {
+  uploads: [{ path: "/work/data.csv", file: "./data.csv" }, { path: "/work/cfg.json", data: JSON.stringify(cfg) }],
+});
+```
+
+`uploads` are local files (`file`) or bytes (`data`), each at the `path` the job
+reads it from (under `/work`). They also work with `submit`, `invoke`,
+`runMany` and `runFile`. Each is uploaded once, as an artifact named like
+`pgr run --upload` names it (`upload-<name>-<16 hex of its SHA-256>`), and the
+job gets it as an input with its `size` and `sha256`, so where Pogoro checks
+inputs the host runs the job only on exactly those bytes. A file already in the
+store is not uploaded again. Files are read into memory for the upload.
+
+### Relayed transfer
+
+```js
+const job = await c.run("python fit.py", { uploads, transport: "auto" });
+const sent = await job.transfer; // { path: "relay", relay: "use1.relay.pogoro.net", bytes: ... }
+```
+
+With `transport: "relay"` the files are not uploaded first: after the submit
+they stream straight to whichever host takes the job, through a Pogoro relay,
+like `pgr run --transfer relay`. Only while the server has relayed transfer on;
+`"auto"` uses it when it can and the store otherwise,
+`"relay"` throws `PogoroError` code `relay_unavailable` instead. The default
+stays `"store"`.
+
+- **Privacy.** The SDK dials only relays named on the coordinator's signed relay
+  list (an ed25519 signature checked here, with the key from
+  `PGR_RELAY_TICKET_PUBLIC_KEYS` or `relayPublicKeys` when set, else the one
+  the server names), by name, never an IP address, and checks each relay's TLS
+  key against the SHA-256 pin on that list. You never learn the host's address
+  and the host never learns yours.
+- **Encryption.** Inside the relay, the SDK and the host run a Noise
+  `KK_25519_AESGCM_SHA256` handshake: your side with an X25519 key made for this
+  job only (sent with the submit as `relay_client_key`, so no host can link two
+  of your jobs), the host's side with the key the coordinator pins. Relays see
+  ciphertext, sizes and timing only.
+- **The send.** Files go in 4 MiB chunks with offsets; a dropped link resumes
+  where the host's acknowledgements stopped. The host checks every file's size
+  and SHA-256 against the manifest the coordinator holds. Relays are ranked by
+  TCP round trip; each is tried twice, every relay three times round. Each
+  fallback is reported to the coordinator (metrics only).
+- **`inputsMode`.** `"durable"` (default) also uploads a store copy, created
+  before the submit and filled while the relay sends, which the host takes if
+  no relay can carry the files. `"direct"` sends them only through the relay:
+  the job then fails `inputs_unavailable` if they stop arriving.
+- **When `"auto"` falls back to the store:** the server answers 404 (off),
+  the list does not verify or has expired, no relay answers, a path cannot go
+  in a manifest, or the job also names stored `inputs` (a relayed job takes
+  all its inputs through the relay; this includes a GPU job's packages).
+- **`job.transfer`** (not enumerable) resolves when the send is over and never
+  rejects: `path` is `relay`, `store` (the host takes the durable copy), `done`
+  (the job took no more inputs) or `none` with `error` (`input_digest_mismatch`
+  when a file changed after it was hashed, `inputs_unavailable` for a direct
+  send no relay could carry). `invoke` waits for it and puts it on
+  `result.transfer`. A Node process stays up until the send ends.
+  `onTransferNote` gets notes along the way.
+- QUIC is not used: every relay also takes TLS 1.3 on TCP. Job outputs
+  still come back through the store.
+
+## Auto size
+
+Let Pogoro pick the runtime, CPUs, memory and, for CUDA code, a GPU from the job
+itself. The pick and its price are shown before anything is sent:
+
+```js
+import { readFileSync } from "node:fs";
+import { invoke } from "pogoro";
+const r = await invoke("python train.py", {
+  resources: "auto",
+  sources: { "train.py": readFileSync("train.py", "utf8") },
+});
+```
+
+- Auto reads the command, `packages`, `sources` (`{ path: text }`, only scanned, never
+  uploaded) and `dataBytes` (input the job reads, to size memory). The only request is
+  the public price list.
+- It fills only what you left unset: `runtime`, `image`, `gpu`, `jobClass`, `cpu` or
+  `ram_mb` you pass are kept. A `cpu` or `ram_mb` you pass keeps the job on CPUs.
+- Rules: 1 CPU and 2 GiB by default; NumPy, pandas, scikit-learn and similar get 2 CPUs
+  and 4 GiB; PyTorch, TensorFlow or JAX on the CPU get 4 CPUs and 8 GiB (PyTorch uses
+  the `pytorch` image); parallel code (`worker_threads`, multiprocessing, `make -j`) gets
+  at least 4 CPUs; memory is at least twice `dataBytes` plus 1 GiB. All capped at the
+  coordinator's limits.
+- A GPU is picked only when the code uses CUDA, the coordinator publishes GPU prices, and
+  the job installs nothing (GPU jobs have no network). Otherwise it stays on CPUs and
+  `plan.problems` says why.
+- **The price comes first.** `onEstimate(plan)` gets the pick with `plan.estimate`
+  (`maxMicros` for the whole time limit, `hourlyMicros`) before the job is sent; by
+  default `plan.describe()` is printed with `console.error`. Return `false` to send
+  nothing (`PogoroError` code `estimate_declined`). The estimate is the base price; the
+  submitted job's `estimated_cost_micros` is the coordinator's maximum.
+- `await client.plan(command, options)` returns the same plan without sending;
+  `plan.submit.body` is exactly what would be sent. `remote(fn, { resources: "auto" })`
+  reads the function's own source.
+
+## GPU code anywhere
+
+Turn on GPU mode and code written for an NVIDIA GPU runs on Pogoro whether or
+not a GPU is free.
+
+```js
+const c = new Client({ gpuEnabled: true });            // every job from this client
+// or: export PGR_GPU_ENABLED=1                        // every client in this process
+
+await invoke("python train.py", { gpuEnabled: true }); // one job
+```
+
+| Setting | What the job gets |
+| --- | --- |
+| `gpuEnabled: true` | A GPU when Pogoro can give one; otherwise CPUs, with the GPU code still working. `job.fallback` says why it went to CPUs. |
+| `emulateGpu: true` | Always CPUs, with the GPU code working. For tests and CI. |
+| `gpu: true` (or `"m"`, `"l"`) | A real GPU only; refused when there is none. |
+| none of these (default) | A plain CPU job, as before. |
+
+`c.gpuEnabled` shows the client's setting; `gpuEnabled: false` on a call turns
+it off for that call.
+
+- On CPUs, `.cuda()`, `.to("cuda")`, `device="cuda"`, GPU checkpoints, CUDA
+  autocast and `torch.cuda` calls all work. The job uses the `pytorch-cpu`
+  runtime unless you name one, and gets 4 CPUs and 8 GiB unless you size it.
+  Unlike a GPU job, it can install `packages`. On a GPU it uses `pytorch`.
+- A GPU is tried only when Pogoro publishes GPU prices and you did not size
+  the job (`cpu`, `ram_mb`). A refused GPU submit started nothing, so nothing
+  runs twice. With
+  `resources: "auto"`, CUDA code that gets no GPU goes to CPUs the same way
+  (reason `cuda_fallback`).
+- On CPUs with AMX or AVX512-BF16, CUDA float16 autocast becomes bfloat16;
+  elsewhere it runs at full precision. Math libraries use exactly the job's
+  CPUs, so a job neither wastes nor oversubscribes them.
+- Other CUDA libraries work on CPUs too where they can; see the next section.
+  A CPU is slower than a GPU: split long work with `runMany` (below).
+
+The CPU side is a Python file from pogoro-sdk-python (`pogoro/accel.py`). It
+reaches the job in its environment and is loaded by every Python the job
+starts. It only touches Python programs.
+
+## Libraries that need CUDA
+
+`run` looks at the command, `packages` and `sources` (`{ path: source }`, the
+files your job runs; only scanned, never uploaded) for libraries built for
+NVIDIA GPUs, and makes the job fit them:
+
+- **On a GPU** (`gpu: true`, or `gpuEnabled: true` when a GPU is free), the
+  CUDA 12 build of each library is installed for you: `packages: ["cupy"]`
+  installs `cupy-cuda12x`, `onnxruntime` becomes `onnxruntime-gpu`, `jax`
+  becomes `jax[cuda12]`, and a library your code imports but the runtime lacks
+  (CuPy, DALI, xFormers, ...) is added. With your own image, only the
+  `packages` you list are installed.
+- **On CPUs** (`emulateGpu: true`, or `gpuEnabled: true` with no GPU), these
+  run without a GPU:
+
+  | Library | On CPUs |
+  | --- | --- |
+  | PyTorch | the CPU (see above) |
+  | CuPy, `cupyx.scipy` | NumPy and SciPy (custom kernels need a GPU) |
+  | Numba `@cuda.jit` | Numba's CUDA simulator |
+  | Triton kernels | Triton's interpreter |
+  | ONNX Runtime | the CPU provider |
+  | NVIDIA DALI | its CPU operators; the GPU video reader becomes a CPU reader (needs `av` or `opencv-python-headless`) |
+  | xFormers, FlashAttention | PyTorch's `scaled_dot_product_attention` |
+  | TensorFlow, JAX, bitsandbytes, spconv, Warp, MMCV ops | the CPU |
+  | Faiss GPU indexes | CPU indexes |
+  | `nvidia-smi`, NVML (`pynvml`) | describe the emulated device |
+
+- **Needs a real GPU:** PyCUDA, CUDA Python, TensorRT and Torch-TensorRT,
+  vLLM, DeepSpeed, Apex, Transformer Engine, Mamba kernels, Unsloth, RAPIDS
+  (cuDF, cuML, cuGraph, cuCIM), tiny-cuda-nn, OpenCV's CUDA module, and your
+  own CUDA code (`.cu` files, `CUDAExtension`, `nvcc`). A job that would run
+  them on CPUs is refused before it is sent (`PogoroError` with code
+  `gpu_required`), and with `gpuEnabled: true` a refused GPU throws the same
+  error instead of falling back. Run such a job with `gpu: true`.
+
+`cudaLibs.detect(command, files, packages)` shows what was found (`files` is
+`{ path: source }` or paths to read), and `cudaLibs.table()` lists every
+library.
+
+## Parallel jobs
+
+```js
+const results = await c.runMany(Array.from({ length: 20 }, (_, i) => `python score.py --part ${i}`),
+  { parallel: 10, maxCostUsd: 5 });
+```
+
+- `parallel`: how many jobs run at the same time (default 4).
+- `maxCostUsd`: the most all of them may cost together. Past it nothing more
+  starts, the running jobs are cancelled and it throws `BudgetExceeded`.
+- `keepGoing: true`: an error takes that item's place in the results instead
+  of stopping the rest.
+- `onDone(index, result)`: called as each job ends.
+- `onProgress({ total, done, failed, running, costUsd })`: called each time a
+  job starts or ends. `done` counts the items that ended, failed ones included;
+  `costUsd` is what the ended jobs cost together.
+- `signal`: aborting it cancels the jobs that started, starts no more, and
+  throws its reason.
+- `timeout`: seconds per job (default an hour).
+
+Results come back in the order given, each with `index`, its place in the list.
+Each item is a command, or an object with `command` and settings for that item
+only. If the API key is at its limit of jobs at once, `runMany` waits for one to
+finish instead of failing. The module-level `runMany(...)` uses the default client.
+
+`runEach` takes the same options and gives each Result as its job ends, in the
+order they finish:
+
+```js
+for await (const r of c.runEach(commands, { parallel: 8 })) {
+  console.log(r.index, r.ok, r.output);
+  if (r.output.includes("found")) break;  // cancels the jobs still running
+}
+```
+
+Leaving the loop early (`break`, `return` or a throw) cancels the jobs still
+running and starts no more. An error ends the loop after the results before it;
+with `keepGoing: true` it is given in its item's place instead, with `index`.
+
+## Split jobs
+
+Pogoro can run one job as several parts on separate machines at once. You do
+not choose this: Pogoro decides, and only as a last resort, because a split
+costs more (every part fetches the environment and the inputs again, and one
+lost part restarts them all). A job runs whole on one machine whenever one can
+take it, and is split only when no machine could hold it whole, or when the
+one that could has not freed up after a while.
+
+Only a CPU job (no `jobClass`, no GPU) whose program reads its part can be
+split. `run` notices that by itself when the command or `sources` name
+`PGR_PART_INDEX` or `PGR_PART_COUNT`, and Pogoro picks the number and size of
+the parts:
+
+```js
+const job = await c.run("python score.py", {
+  cpu: 32, ram_mb: 131072,
+  sources: { "score.py": await readFile("score.py", "utf8") },  // it calls part()
+});
+```
+
+The old `parts`, `min_part_ram_mb`, `max_parts` and `splittable` options are
+ignored, with a one-time warning.
+
+Every part runs the same command with the same inputs and cannot reach the
+other parts, so each one picks its own share of the work:
+
+```js
+import { part, myShare } from "pogoro";
+
+const [index, count] = part();                  // [0, 1] when not split
+for (const path of myShare(allFiles.sort())) {  // this part's consecutive slice
+  // ...
+}
+```
+
+`part()` reads `PGR_PART_INDEX` (from 0) and `PGR_PART_COUNT`; a job that does
+not install this package can read them itself, with defaults 0 and 1.
+
+- **Outputs.** Each part's output files are saved separately, as
+  `part-<index>/<name>` for an output named `<name>`, so parts never overwrite
+  each other. Join them yourself after the job (in index order, if order matters).
+- **Logs.** `c.logs(job.id)` gives every part's lines merged, each prefixed
+  `[part N] `; `c.logs(job.id, { part: N })` gives one part's.
+- **Status.** The job succeeds when every part succeeds. If one part fails, the
+  job fails and the other parts are stopped. If a part's machine is lost, the
+  whole job is queued again and every part starts over. `job.parts` lists each
+  part's status, size and exit code once the job is planned.
+- **Cost.** The job costs what its parts cost together.
+
+## Retry-safe submits
+
+Every submit carries an idempotency key (the `Idempotency-Key` header, a random
+32-character key per submit), and the client sends the same key on each retry
+of that submit. So a submit whose answer was lost (a dropped connection, a
+500, 502, 503 or 504) is retried safely: Pogoro answers a repeated key with the
+job it already made instead of starting a second one.
+
+Pass your own key to dedupe across your own retries, such as a web app that may
+handle the same queue message twice:
+
+```js
+const job = await c.run("python render.py", { idempotencyKey: message.id });  // 1-128 of A-Z a-z 0-9 _ . : -
+job.replayed;  // true when this key had already made this job
+```
+
+- Keys are kept for 24 hours, per account. The same key with a different job
+  throws `IdempotencyKeyReused` and submits nothing.
+- A refused submit (a 4xx) is not kept, so its key can be used again.
+- When a GPU submit is refused and the job goes to CPUs, the CPU job is sent
+  with the key plus `:cpu`.
+- In `runMany`, give each item its own key in its object.
+- `c.submit(body, { idempotencyKey })` sends a body from `prepare` or `plan`
+  the same way.
+- A coordinator that does not support keys ignores them; there a retried
+  submit after a lost answer can start a second job.
+
+## API keys and their limits
+
+Keys made on the account page can carry a monthly spend limit, a daily job
+limit, a limit of jobs at once and an end date. A job refused by one of them
+throws `KeyLimitExceeded` (`.limit` names which); the client never retries it.
+`await c.keyUsage()` shows the key's limits and what it has used. With a
+person's sign-in or an admin key, `listKeys`, `createKey`, `updateKey` (0
+removes a limit) and `deleteKey` manage keys from code. `createKey` gives the
+key `DEFAULT_KEY_SCOPES` (jobs, artifacts, secrets) unless you name others in
+`scopes`, and its answer holds the secret once, in `token`.
+
+```js
+const { token } = await c.createKey("ci", { monthlySpendLimitUsd: 20, concurrentJobLimit: 4 });
+await c.updateKey(id, { dailyJobLimit: 0 });  // no daily limit
+```
+
+## Costs
+
+`r.costMicros` and `r.costUsd` (USD micros: 1,000,000 is $1). `costMicros(job)`
+reads the same from any job: the coordinator's running cost, which stops when the
+job ends (a job that never ran cost nothing). It is the figure `pgr run` and the
+desktop app show; the bill can differ from it by at most one 30-second tick, and
+the account's billing (`client.billing()`) is the record. `formatUsd(micros)` prints it.
+
+```js
+await invoke("node long.js", { maxCostUsd: 0.5 });  // cancels the job past 50 cents
+console.log((await c.spend({ limit: 20 })).total_usd);  // the newest 20 jobs
+console.log(await c.billing());  // plan, balance, this month (a signed-in person only)
+```
+
+`maxCostUsd` is checked each time the job is read, so a fast-growing job can
+pass it by one read's worth before it is cancelled; it throws `BudgetExceeded`.
+
+## Timeouts, cancels and failures
+
+- `invoke` cancels the job when the wait times out (`WaitTimeout`), when its
+  `signal` aborts, or when it passes `maxCostUsd`. Cancelling a job that
+  already finished is not an error.
+- A failed job is returned, not thrown: check `r.ok` or call
+  `r.raiseForStatus()`. `r.output` keeps the last 1 MiB (`maxOutputBytes`);
+  `r.truncated` says when it was cut.
+- A failed log read never fails or cancels the job.
+- Reads are retried on 429, 502, 503 and 504 and on connection errors, with
+  backoff that honors `Retry-After`. Submits are retried the same way (and on
+  500), with one idempotency key for all tries, so a retry never starts the job
+  twice (see Retry-safe submits). A 429 for a limit (`key_limit_reached`,
+  `quota_exceeded`) is never retried.
+- Mistakes the client can see (an empty command, an unknown runtime, `parts`
+  with a GPU, ...) throw `RangeError` or `TypeError` before anything is sent.
+
+## Errors
+
+API errors are `PogoroError` (`status`, `code`, `message`, `details`).
+`WaitTimeout`, `JobFailed`, `BudgetExceeded`, `KeyLimitExceeded`,
+`IdempotencyKeyReused` and `RemoteError` extend it.
+
+## Moving from the old SDK
+
+The package is `pogoro` and the error class is `PogoroError`; the old package
+name, error class name, environment variable prefix and settings folder are
+gone (use `PGR_...` and `pgr login`). `c.run(image, command, options)` still
+works, as does `new Client(baseUrl, token, opts)`. Change the import to
+`pogoro`, and drop the image where a runtime fits.
+
+## Also here
+
+Artifacts (`uploadArtifact`, `findArtifact`, `downloadArtifact` through
+presigned URLs, which never receive your key) and the marketplace reads
+(`searchTools`, `allTools`, `getTool`, `toolDownload`). When the coordinator
+asks for it (`multipart_above_bytes`), `uploadArtifact` sends a larger file in
+parts (`uploadParts`): each part's PUT is bound to its length and SHA-256, a
+failed part is retried twice with a fresh URL, and any failure aborts the
+upload. `withInputManifest(input, data)` adds an input's `size` and `sha256`
+for your own `inputs` (`inputPathAllowed` says whether its path may carry
+them).
+
+## Tests
+
+```sh
+npm install         # esbuild and TypeScript, for the build and type checks
+npm test            # Node
+npm run test:bun    # the same tests under Bun
+npm run test:deno   # and under Deno
+npm run test:types  # tsc --strict on test/types (also part of npm test)
+```
+
+`npm test` also bundles the core for an edge runtime and runs it with web globals
+only, loads the package with `require` and `import`, and fails when a generated
+file is out of date. Generated files are checked in, so a checkout works without
+a build: `src/data.js` (the two shared files below, as JavaScript, so edge
+runtimes need not read files) and `dist/cjs/` (the CommonJS build and its
+types). After changing `src/`, run `npm run build`.
+
+`test/fixtures` holds the shared contract fixtures, the same as the Python
+SDK's `tests/fixtures`; keep the two in step. The remote
+function tests run the jobs' commands on this machine, so they need `node` and
+`sh`. The CUDA fallback test runs its shell prefix here too, so it needs
+`python3`, `base64` and `gunzip`; the GPU packages test unpacks with `tar` and
+`gzip` and is skipped without them.
+
+`src/accel_shim.b64` is the CUDA fallback as jobs receive it. It comes from
+the Python SDK: after changing `pogoro/accel.py` there, run its
+`scripts/accel-shim.py`, then copy `tests/shared/accel_shim.b64` to `src/` and
+`test/shared/`, and `accel_shim.json` to `test/shared/`, and run `npm run build`.
+A test checks the copy.
+The same goes for `tests/shared/cuda_libs.json` (to `src/` and `test/shared/`)
+and `gpu_setup.json` (to `test/shared/`): tests check that the table is the
+same and that the setup job and its shell prefix match the Python SDK's byte
+for byte. `auto_cases.json` comes from the same place.
+
+## License
+
+Apache License 2.0; see `LICENSE`.

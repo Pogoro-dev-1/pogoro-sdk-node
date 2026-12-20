@@ -1,0 +1,1941 @@
+// Pogoro Node SDK. Hand-written from the Pogoro API's OpenAPI description (servers: {public_url}/v1).
+// Mirrors the Python SDK (pogoro-sdk-python): same retry rules, runtimes and wire shapes.
+// No `node:` imports here: this module loads in Node, Bun, Deno and edge runtimes. Node
+// built-ins are reached through platform.js, only by the features that read files.
+import { builtin, needBuiltin, processEnv, randomHex, sha256Async, sha256Base64Async, utf8Length } from "./platform.js";
+import { sha256Hex } from "./sha256.js";
+import { buildJob, GPU_CLASSES, RUNTIMES } from "./runtimes.js";
+import { infer as inferAuto, estimate as estimateAuto, describe as describeAuto } from "./auto.js";
+import * as cudaLibs from "./cuda_libs.js";
+import * as gpuSetup from "./gpu_setup.js";
+import * as relay from "./relay.js";
+
+export { RUNTIMES, GPU_CLASSES, ACCEL_DIR, PYPI_HOSTS, runtimeIds, getRuntime, buildJob, shellQuote, accelShim, accelEnv } from "./runtimes.js";
+export { infer as inferAuto, estimate as estimateAuto, describe as describeAuto } from "./auto.js";
+export { part, myShare, shareBounds } from "./parts.js";
+export { cudaLibs, gpuSetup };
+export { verifyRelayList, RelayError, PUBLIC_KEYS_ENV as RELAY_PUBLIC_KEYS_ENV } from "./relay.js";
+
+export const VERSION = "0.4.0";
+export const PRODUCTION_COORDINATOR = "https://pogoro.net";
+export const TERMINAL_STATUSES = new Set(["succeeded", "failed", "cancelled", "lost", "preempted"]);
+const RETRY_STATUSES = new Set([429, 502, 503, 504]);
+// A submit that carries an idempotency key is retried like a read, and on 500 too:
+// the coordinator answers a repeat with the job it already made.
+const KEYED_RETRY_STATUSES = new Set([...RETRY_STATUSES, 500]);
+export const IDEMPOTENCY_HEADER = "Idempotency-Key";
+export const REPLAYED_HEADER = "Idempotent-Replayed";
+const KEY_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+/** A 429 with one of these codes is a limit, not load: waiting seconds does not clear it. */
+export const NO_RETRY_CODES = new Set(["key_limit_reached", "quota_exceeded"]);
+// Sizes for GPU code running on CPUs: Auto's size for a model on the CPU.
+const FALLBACK_CPU = 4, FALLBACK_RAM_MB = 8192;
+// The coordinator's size for a job that names none, and its smallest part.
+const SPLIT_DEFAULT_RAM_MB = 2048, SPLIT_MIN_PART_RAM_MB = 128;
+// runFile: where the job finds the file, and the coordinator's limit for one input.
+const FILE_INPUT_DIR = "/work/in";
+const MAX_INPUT_BYTES = 256 << 20;
+// Input manifest (the coordinator's path rules and file size limit): the job
+// directory, the longest path (without "/work/") and the largest input it describes.
+const WORK_DIR = "/work";
+const MANIFEST_MAX_PATH_BYTES = 1000;
+const MANIFEST_MAX_FILE_BYTES = 16 * 2 ** 30;
+// Uploads in parts: the largest part the
+// coordinator may plan, how often one part's PUT is tried (each retry signs a fresh URL),
+// and the shortest time one part's PUT is given.
+const MULTIPART_MAX_PART_BYTES = 64 << 20;
+const MULTIPART_PUT_ATTEMPTS = 3;
+const MULTIPART_PUT_MIN_TIMEOUT_S = 600;
+// Relayed transfer: a relay-ticket long poll (at most 25 s) plus slack, as the Pogoro CLI.
+const RELAY_TICKET_TIMEOUT_S = 40;
+// Stops a job's relayed send (the wait for it ended).
+const TRANSFER_STOPS = new WeakMap();
+
+/**
+ * `uploads` as `[{ path, file?, data?, name }]`: `data` as bytes, `name` the artifact
+ * name base (pgr's uploadName: the file's own name, made safe).
+ */
+function normalizeUploads(uploads) {
+  if (uploads == null) return [];
+  if (!Array.isArray(uploads)) throw new TypeError("uploads must be an array of { path, file } or { path, data }");
+  return uploads.map((u, i) => {
+    if (!u || typeof u !== "object" || typeof u.path !== "string" || !u.path.trim()) throw new TypeError(`uploads[${i}] needs a path (where the job finds it, such as /work/data.csv)`);
+    if ((u.file == null) === (u.data == null)) throw new TypeError(`uploads[${i}] needs exactly one of file (a local path) or data (bytes)`);
+    const path = u.path.trim();
+    const base = u.name ?? (u.file != null ? String(u.file).split(/[\\/]/).pop() : path.split("/").pop());
+    return u.file != null ? { path, file: String(u.file), base } : { path, data: toBytes(u.data), base };
+  });
+}
+
+/** pgr's uploadName: "upload-", the base made safe, "-" and 16 hex characters of the digest. */
+export function uploadName(base, sha256) {
+  const safe = String(base ?? "").replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[-.]+|[-.]+$/g, "") || "file";
+  return "upload-" + safe + "-" + String(sha256).replace(/^sha256:/, "").slice(0, 16);
+}
+
+function readLocal(file) {
+  return new Uint8Array(needBuiltin("fs", "uploads").readFileSync(file));
+}
+
+/**
+ * Whether `path` may carry an input manifest entry: the coordinator's input path rules (relative
+ * to /work or written as /work/..., not empty, at most 1000 bytes, no "." or ".." segment,
+ * no leading, trailing or doubled slash, no backslash, no control character).
+ */
+export function inputPathAllowed(path) {
+  if (typeof path !== "string") return false;
+  const rel = path.startsWith(WORK_DIR + "/") ? path.slice(WORK_DIR.length + 1) : path;
+  if (rel === "" || utf8Length(rel) > MANIFEST_MAX_PATH_BYTES) return false;
+  if (rel.startsWith("/") || rel.endsWith("/") || rel.includes("//") || rel.includes("\\")) return false;
+  if (rel.split("/").some((seg) => seg === "." || seg === "..")) return false;
+  return !/[\u0000-\u001f\u007f]/.test(rel);
+}
+
+/**
+ * `input` (`{ artifact, path }`) with its manifest entry for the exact bytes uploaded:
+ * `size` in bytes and `sha256` as 64 lowercase hex characters. With Pogoro's input
+ * manifest on, the host checks the bytes it receives against them before the job's
+ * process starts (a difference fails the job `input_digest_mismatch`, not billed). Both
+ * fields are left out when the path does not pass `inputPathAllowed` or the input is
+ * over 16 GiB, so the submit still works. `sha256` may be given (bare hex or
+ * "sha256:" + hex) to skip hashing `data` again.
+ */
+export async function withInputManifest(input, data, sha256) {
+  const bytes = toBytes(data);
+  if (!inputPathAllowed(input?.path) || bytes.length > MANIFEST_MAX_FILE_BYTES) return input;
+  const hex = (sha256 ? String(sha256).replace(/^sha256:/, "") : await sha256Async(bytes)).toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(hex)) throw new TypeError("sha256 must be 64 hex characters");
+  return { ...input, size: bytes.length, sha256: hex };
+}
+const FILE_EXTS = [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"];
+
+/** Scopes createKey gives a key unless others are named; never account:admin. */
+export const DEFAULT_KEY_SCOPES = Object.freeze(["jobs:read", "jobs:write", "artifacts", "secrets"]);
+
+export class PogoroError extends Error {
+  constructor(status, code, message, details = {}) {
+    super(`${status} ${code}: ${message}`);
+    this.name = "PogoroError";
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
+
+/**
+ * The API key reached a limit set on it on the account page (429 `key_limit_reached`):
+ * its monthly spend, jobs per day or jobs at once. `limit` names which one. Raise the
+ * limit or wait for it to reset; retrying at once does not help, so the client never
+ * retries it.
+ */
+export class KeyLimitExceeded extends PogoroError {
+  constructor(status, code, message, details = {}) {
+    super(status, code, message, details);
+    this.name = "KeyLimitExceeded";
+    this.limit = String(details?.limit || "");
+  }
+}
+
+/**
+ * 422 `idempotency_key_reused`: the idempotency key was already used, in the last
+ * 24 hours, for a submit with a different body. Use a new key for a different job;
+ * nothing was submitted.
+ */
+export class IdempotencyKeyReused extends PogoroError {
+  constructor(status, code, message, details = {}) {
+    super(status, code, message, details);
+    this.name = "IdempotencyKeyReused";
+  }
+}
+
+export class WaitTimeout extends PogoroError {
+  constructor(jobId, lastStatus) {
+    super(0, "wait_timeout", `job ${jobId} still ${lastStatus} at timeout`, { job_id: jobId, status: lastStatus });
+    this.name = "WaitTimeout";
+    this.jobId = jobId;
+    this.lastStatus = lastStatus;
+  }
+}
+
+/** `result.raiseForStatus()` on a job that did not succeed; `.result` has the job and output. */
+export class JobFailed extends PogoroError {
+  constructor(result) {
+    const j = result.job;
+    const why = j.exit_code != null ? `exit code ${j.exit_code}` : (j.failure_reason || j.status);
+    super(0, "job_" + j.status, `job ${j.id} ${j.status} (${why})`, { job_id: j.id, status: j.status });
+    this.name = "JobFailed";
+    this.result = result;
+  }
+}
+
+/** The job's cost passed `maxCostUsd` while waiting; the job was cancelled. */
+export class BudgetExceeded extends PogoroError {
+  constructor(job, limitMicros) {
+    super(0, "budget_exceeded", `job ${job.id} reached ${formatUsd(costMicros(job))}, over the ${formatUsd(limitMicros)} limit; it was cancelled`,
+      { job_id: job.id, cost_micros: costMicros(job), limit_micros: limitMicros });
+    this.name = "BudgetExceeded";
+    this.job = job;
+  }
+}
+
+// -- costs ------------------------------------------------------------------
+/**
+ * What a job has cost so far, in USD micros (1,000,000 = $1): the coordinator's running
+ * figure, which stops when the job ends (as `pgr run` and the desktop app show it).
+ * `estimated_cost_micros` is not used: until the host reports usage, and for a job that
+ * never ran, it is the job's maximum cost, not what it cost.
+ */
+export function costMicros(job) {
+  return Math.max(job?.running_cost_micros ?? 0, 0);
+}
+
+/** `$0.0123` below a dollar, `$12.35` above. */
+export function formatUsd(micros) {
+  const usd = micros / 1e6;
+  return "$" + (Math.abs(usd) < 1 ? usd.toFixed(4) : usd.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
+}
+
+/** A finished job and its output, as `Client.invoke` returns it. */
+export class Result {
+  constructor(job, output = "", truncated = false) {
+    this.job = job;
+    this.output = output;
+    this.truncated = truncated;
+  }
+  get ok() { return this.job.status === "succeeded"; }
+  get exitCode() { return this.job.exit_code ?? null; }
+  get costMicros() { return costMicros(this.job); }
+  get costUsd() { return this.costMicros / 1e6; }
+  /** Throw JobFailed unless the job succeeded; returns this so calls chain. */
+  raiseForStatus() {
+    if (!this.ok) throw new JobFailed(this);
+    return this;
+  }
+  /**
+   * The output parsed as JSON: the whole output, else its last line that is not empty
+   * (for a program that logs first and prints its answer last). Throws JobFailed unless
+   * the job succeeded, and PogoroError code `output_not_json` when neither parses.
+   */
+  json() {
+    this.raiseForStatus();
+    const text = this.output.trim();
+    const parse = (s) => {
+      try {
+        return { value: JSON.parse(s) };
+      } catch {
+        return null;
+      }
+    };
+    const got = parse(text) ?? parse(text.split("\n").map((l) => l.trim()).filter(Boolean).pop() ?? "");
+    if (got) return got.value;
+    throw new PogoroError(0, "output_not_json", `job ${this.job.id} did not print JSON` +
+      (this.truncated ? " (its output was cut to maxOutputBytes)" : ""), { job_id: this.job.id });
+  }
+}
+
+// -- sign-in ----------------------------------------------------------------
+/** PGR_<name>, else "". Blank values count as unset. */
+export function getenv(name, env = processEnv()) {
+  return (env["PGR_" + name] ?? "").trim();
+}
+
+/** Where the CLI saves its sign-in: ~/.pogoro/config.json ("" where the runtime has no home folder). */
+export function configPath(home = builtin("os")?.homedir() ?? "") {
+  if (!home) return "";
+  const path = builtin("path");
+  return path ? path.join(home, ".pogoro", "config.json") : home.replace(/\/+$/, "") + "/.pogoro/config.json";
+}
+
+function savedLogin(home) {
+  try {
+    const fs = builtin("fs"), file = configPath(home);
+    if (!fs || !file) return ["", ""];
+    const d = JSON.parse(fs.readFileSync(file, "utf8"));
+    // The newer encrypted config (version 2) is not read here: set PGR_API_KEY instead.
+    if (!d || typeof d !== "object" || d.version === 2) return ["", ""];
+    return [String(d.server ?? "").trim(), String(d.token ?? "").trim()];
+  } catch {
+    return ["", ""];
+  }
+}
+
+function canonical(url) {
+  const u = new URL(url);
+  const port = u.port || (u.protocol === "https:" ? "443" : "80");
+  return `${u.protocol}//${u.hostname.toLowerCase()}:${port}`;
+}
+
+/**
+ * Find the server and token the way the CLI does. Server: baseUrl, PGR_SERVER, the saved
+ * sign-in's server, then https://pogoro.net. Token: token, PGR_API_KEY, PGR_TOKEN,
+ * then the saved sign-in's token, only for the server it belongs to.
+ */
+export function resolveLogin(baseUrl, token, { env = processEnv(), home } = {}) {
+  const [savedServer, savedToken] = savedLogin(home);
+  const server = (baseUrl ?? "").trim() || getenv("SERVER", env) || savedServer || PRODUCTION_COORDINATOR;
+  let tok = (token ?? "").trim() || getenv("API_KEY", env) || getenv("TOKEN", env);
+  if (!tok && savedToken && savedServer) {
+    let same = false;
+    try { same = canonical(savedServer) === canonical(server); } catch { /* not a URL */ }
+    if (same) tok = savedToken;
+  }
+  if (!tok) {
+    throw new PogoroError(0, "not_signed_in", `no Pogoro API key: set PGR_API_KEY (create one at ${server.replace(/\/+$/, "")}/account), pass a token, or sign in with the CLI`);
+  }
+  return [server, tok];
+}
+
+function isLoopback(host) {
+  // A URL's hostname is normalized: IPv4 in dotted decimal, IPv6 compressed in brackets.
+  const h = host.replace(/^\[|\]$/g, "");
+  return h === "localhost" || h === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
+}
+
+/** The URL without a trailing slash. Plain http only to loopback unless allowInsecure. */
+export function checkServerUrl(url, { allowInsecure = false } = {}) {
+  let u;
+  try { u = new URL(String(url).trim()); } catch { u = null; }
+  if (!u || (u.protocol !== "http:" && u.protocol !== "https:") || !u.hostname) {
+    throw new RangeError(`server URL must look like https://pogoro.net (got ${JSON.stringify(url)})`);
+  }
+  if (u.username || u.password || u.search || u.hash) throw new RangeError("server URL must not carry a user name, password, query or fragment");
+  if (u.protocol === "http:" && !allowInsecure && !isLoopback(u.hostname)) {
+    throw new RangeError(`refusing to send your token over plain http to ${u.hostname}; use https, or pass allowInsecure for a test server`);
+  }
+  return String(url).trim().replace(/\/+$/, "");
+}
+
+const defaultSleep = (s, signal) => new Promise((ok, fail) => {
+  const t = setTimeout(done, s * 1000);
+  function stop() {
+    clearTimeout(t);
+    fail(signal.reason);
+  }
+  function done() {
+    signal?.removeEventListener("abort", stop);
+    ok();
+  }
+  if (signal?.aborted) return stop();
+  signal?.addEventListener("abort", stop, { once: true });
+});
+
+/** `promise`, or a rejection with the signal's reason as soon as it aborts. */
+function unlessAborted(promise, signal) {
+  if (!signal) return promise;
+  return new Promise((ok, fail) => {
+    const stop = () => fail(signal.reason);
+    if (signal.aborted) return stop();
+    signal.addEventListener("abort", stop, { once: true });
+    Promise.resolve(promise).then(
+      (v) => { signal.removeEventListener("abort", stop); ok(v); },
+      (e) => { signal.removeEventListener("abort", stop); fail(e); });
+  });
+}
+
+/** A signal that aborts when any of `signals` does (AbortSignal.any is not in Node 18). */
+function anySignal(signals) {
+  const list = signals.filter(Boolean);
+  if (list.length <= 1) return list[0];
+  const ctl = new AbortController();
+  for (const s of list) {
+    if (s.aborted) {
+      ctl.abort(s.reason);
+      break;
+    }
+    s.addEventListener("abort", () => ctl.abort(s.reason), { once: true, signal: ctl.signal });
+  }
+  return ctl.signal;
+}
+
+/**
+ * Client for the /v1 API. GETs are retried on 429/502/503/504 and connection errors
+ * with exponential backoff (Retry-After honored). A job submit carries an idempotency
+ * key (the `Idempotency-Key` header), so it is retried on connection errors and
+ * 500/502/503/504 too: the coordinator answers a repeated key with the job it already
+ * made instead of making a second one. Other non-GET requests are retried only on 429
+ * (the server refused them). A 429 for a key limit or quota is never retried.
+ */
+export class Client {
+  /**
+   * `new Client()` finds the server and key on its own (see resolveLogin).
+   * `new Client(baseUrl, token, opts)` and `new Client({ ...opts })` also work.
+   * `gpuEnabled: true` (or PGR_GPU_ENABLED=1) turns GPU mode on for every job this
+   * client runs; see `run`.
+   */
+  constructor(baseUrl, token, opts = {}) {
+    if (baseUrl && typeof baseUrl === "object") {
+      opts = baseUrl;
+      baseUrl = opts.baseUrl;
+      token = opts.token;
+    }
+    const env = opts.env ?? processEnv();
+    const [server, tok] = resolveLogin(baseUrl, token, { env, home: opts.home });
+    this.baseUrl = checkServerUrl(server, { allowInsecure: opts.allowInsecure });
+    // Not enumerable, so the token stays out of console.log and JSON.stringify.
+    Object.defineProperty(this, "token", { value: tok, enumerable: false, writable: true });
+    this.timeout = opts.timeout ?? 30;
+    this.maxRetries = opts.maxRetries ?? 3;
+    this.retryBase = opts.retryBase ?? 0.5;
+    this.retryMax = opts.retryMax ?? 10;
+    this.sleep = opts.sleep ?? defaultSleep;
+    this.fetch = opts.fetch ?? globalThis.fetch;
+    this.gpuEnabled = opts.gpuEnabled == null
+      ? ["1", "true", "yes", "on"].includes(getenv("GPU_ENABLED", env).toLowerCase())
+      : Boolean(opts.gpuEnabled);
+    // Relayed transfer: the coordinator's relay key(s) to verify the relay list with
+    // (else the ones GET /v1/relays names), and a resolver for relay names (tests).
+    this.relayPublicKeys = opts.relayPublicKeys ?? String(env[relay.PUBLIC_KEYS_ENV] ?? "").trim();
+    this.relayLookup = opts.relayLookup ?? null;
+  }
+
+  // Relayed sends prepared for a submit, by the job's client key (see #stageInputs).
+  #relayPlans = new Map();
+
+  async request(method, path, body, query) {
+    return (await this.exchange(method, path, body, query)).data;
+  }
+
+  /**
+   * `{ data, headers }` of a request. One with `idempotencyKey` is retried like a GET,
+   * since a repeat cannot make a second job.
+   */
+  async exchange(method, path, body, query, { idempotencyKey = "", timeout } = {}) {
+    let url = this.baseUrl + "/v1" + path;
+    if (query) {
+      const q = new URLSearchParams();
+      for (const [k, v] of Object.entries(query)) if (v !== undefined && v !== null) q.append(k, String(v));
+      const s = q.toString();
+      if (s) url += "?" + s;
+    }
+    const headers = { Authorization: "Bearer " + this.token, Accept: "application/json", "User-Agent": `pogoro-node/${VERSION}` };
+    let data;
+    if (body !== undefined) {
+      data = JSON.stringify(body);
+      headers["Content-Type"] = "application/json";
+    }
+    if (idempotencyKey) headers[IDEMPOTENCY_HEADER] = idempotencyKey;
+    const safe = method === "GET" || Boolean(idempotencyKey);
+    const statuses = idempotencyKey ? KEYED_RETRY_STATUSES : RETRY_STATUSES;
+    for (let attempt = 0; ; attempt++) {
+      let err, retryable, retryAfter = null;
+      try {
+        const resp = await this.fetch(url, { method, headers, body: data, signal: AbortSignal.timeout((timeout ?? this.timeout) * 1000) });
+        const raw = await resp.text();
+        if (resp.ok) return { data: raw ? JSON.parse(raw) : null, headers: resp.headers };
+        err = errorFrom(resp.status, raw);
+        retryable = statuses.has(resp.status) && (safe || resp.status === 429) && !NO_RETRY_CODES.has(err.code);
+        retryAfter = parseRetryAfter(resp.headers.get("retry-after"));
+      } catch (e) {
+        if (e instanceof SyntaxError) throw new PogoroError(0, "decode", e.message);
+        if (!safe) throw new PogoroError(0, "connection", String(e?.message ?? e));
+        err = new PogoroError(0, "connection", String(e?.message ?? e));
+        retryable = true;
+      }
+      if (!retryable || attempt >= this.maxRetries) throw err;
+      const delay = Math.min(this.retryMax, this.retryBase * 2 ** attempt);
+      await this.sleep(retryAfter !== null ? Math.max(delay, retryAfter) : delay * (0.5 + Math.random() * 0.5));
+    }
+  }
+
+  // -- jobs ---------------------------------------------------------------
+  /**
+   * Submit a job and return it at once.
+   *
+   *   c.run("echo hello")                                  // node runtime, shell line
+   *   c.run(["python", "train.py"], { runtime: "pytorch" }) // GPU, torch and numpy ready
+   *   c.run("node app.js", { packages: ["lodash@4"] })      // installs lodash first
+   *   c.run("nvidia-smi", { gpu: true })                     // CUDA image, gpu.s
+   *
+   * A string runs with `sh -c`; an array runs as is. Other options are SubmitJobRequest
+   * fields; use `jobClass` for the wire field `class`. The old form
+   * `run(image, command, options)` still works.
+   *
+   * `resources: "auto"` picks the runtime, cpu, ram_mb and (for CUDA code) a GPU class
+   * from the command, `packages`, `sources` (`{ path: text }`) and `dataBytes`, filling
+   * only what you left unset; see `plan`. The pick and its estimated price go to
+   * `onEstimate(plan)` before anything is sent (default: printed with console.error);
+   * return `false` from it to send nothing.
+   *
+   * GPU mode is for code written for an NVIDIA GPU. `gpuEnabled: true` (the client's
+   * setting when left out) runs the job on a GPU when Pogoro can give it one, and
+   * otherwise on CPUs through the CUDA fallback, so `.cuda()` and the rest still work;
+   * `job.fallback` says why it went to CPUs. `emulateGpu: true` always uses the CPUs
+   * (for tests and CI). `gpu: true` asks for a real GPU only. A job on the CPU fallback
+   * gets 4 CPUs and 8 GiB unless you size it.
+   *
+   * CUDA libraries (see `cudaLibs`) are found in the command, `packages` and
+   * `sources`. On CPUs, one that needs a real GPU (PyCUDA, TensorRT, ...) is refused
+   * before anything is sent (PogoroError code `gpu_required`). A GPU job that needs
+   * packages gets them installed first, in their CUDA 12 builds, by a setup job it
+   * waits for (`job.setupJob`); the next GPU job with the same packages reuses them.
+   *
+   * `parts: N` lets Pogoro run the job as up to N parts on separate machines at once,
+   * each with a share of `cpu` and `ram_mb` (CPU jobs only); see `splitFields` and
+   * `part()`.
+   *
+   * Each submit carries an idempotency key, so a submit that failed on the way (a
+   * dropped connection, a 5xx) is sent again without starting a second job. Pass
+   * `idempotencyKey` (1 to 128 of A-Z a-z 0-9 _ . : -) to dedupe your own retries
+   * too, such as a queue message id: within 24 hours the same key and the same job
+   * return the job already made (`job.replayed`), and the same key with a different
+   * job throws IdempotencyKeyReused.
+   *
+   * `uploads` are local files or bytes the job reads: `{ path, file }` or
+   * `{ path, data }`, where `path` is where the job finds it (under /work). By default
+   * (`transport: "store"`) each is uploaded once as an artifact named by its content and
+   * given to the job as an input with its size and SHA-256. `transport: "relay"` streams
+   * them instead through a Pogoro relay to whichever host takes the job, end-to-end
+   * encrypted with a key made for this job only, so neither side learns the other's
+   * address; `"auto"` does that when the server offers it and falls back to the store
+   * otherwise. With `inputsMode: "durable"` (the default) a store copy is uploaded too,
+   * which the host takes if the relay stalls; `"direct"` sends the files only through the
+   * relay. The send runs after the submit: `job.transfer` resolves when it is over (see
+   * TransferResult). Relayed transfer needs Node.js.
+   */
+  async run(command, a, b) {
+    let options;
+    if (Array.isArray(a)) {
+      // run(image, command, options)
+      if (typeof command !== "string") throw new TypeError("run(image, command): image must be a string");
+      options = { ...(b ?? {}) };
+      if (options.runtime != null || options.image != null) throw new RangeError("run(image, command) takes no runtime or image option");
+      options.image = command;
+      command = a;
+    } else {
+      options = { ...(a ?? {}) };
+    }
+    let { resources, onEstimate, sources, dataBytes, gpuEnabled, emulateGpu = false, parts, idempotencyKey,
+      uploads, transport, inputsMode, onTransferNote, ...plain } = options;
+    const key = idempotencyKey != null ? checkIdempotencyKey(idempotencyKey) : newIdempotencyKey();
+    const staged = await this.#stageInputs({ uploads, transport, inputsMode, onTransferNote, inputs: plain.inputs, projectId: plain.project_id });
+    if (staged) Object.assign(plain, staged.fields);
+    try {
+      return await this.#run(command, key, { resources, onEstimate, sources, dataBytes, gpuEnabled, emulateGpu, parts, plain });
+    } finally {
+      if (staged?.fields.relay_client_key) this.#relayPlans.delete(staged.fields.relay_client_key);
+    }
+  }
+
+  async #run(command, key, { resources, onEstimate, sources, dataBytes, gpuEnabled, emulateGpu, parts, plain }) {
+    // Splitting is Pogoro's decision, never the caller's:
+    // the old options are ignored, and a program that reads its part is marked.
+    if (parts != null || SPLIT_OPTIONS.some((k) => k in plain)) {
+      warnSplitChoiceGone();
+      for (const k of SPLIT_OPTIONS) delete plain[k];
+    }
+    const partAware = readsParts(command, sources);
+    const split = (body) => markParts(body, partAware);
+    const mode = gpuMode(this.gpuEnabled, gpuEnabled, emulateGpu, plain.gpu, plain);
+    const libs = cudaLibs.detect(command, sources, plain.packages);
+    if (resources != null) {
+      if (resources !== "auto") throw new RangeError("resources must be \"auto\" (or left out to size the job yourself)");
+      const info = await this.jobSize();
+      const planFor = (m) => autoPlan(info, command, { ...plain, sources, dataBytes, gpuMode: m }, (c, o) => this.prepare(c, o));
+      const plan = planFor(mode);
+      await confirmEstimate(plan, onEstimate);
+      const body = split({ ...plan.submit.body });
+      if (!GPU_CLASSES.includes(body.class)) {
+        if (mode === "cpu" || plan.reasons.includes("cuda_fallback")) refuseCpu(libs);
+        return this.#submit(body, "", { key });
+      }
+      const ready = await this.#withPackages(body, plan.submit.packages, libs, plain.image);
+      if (mode === "auto") {
+        return this.#submitOrFallBack(ready, async () => {
+          refuseCpu(libs);
+          return planFor("cpu").submit.body;
+        }, key);
+      }
+      return this.#submit(...ready, { key });
+    }
+    if (dataBytes || onEstimate != null) throw new RangeError("dataBytes and onEstimate go with resources: \"auto\"");
+
+    const bodyFor = async (m, info) => {
+      let opts = plain;
+      if (m === "cpu") {
+        refuseCpu(libs);
+        if (plain.cpu == null && plain.ram_mb == null) opts = fallbackSize(plain, info ?? (await this.jobSize()));
+      }
+      if (m === "gpu") {
+        // GPU mode is for PyTorch code: a GPU job on the pytorch runtime unless one is named.
+        opts = { ...opts };
+        if ((opts.gpu == null || opts.gpu === false) && !GPU_CLASSES.includes(opts.jobClass ?? opts.class)) opts.gpu = true;
+        if (opts.runtime == null && opts.image == null && opts.installer == null) opts.runtime = "pytorch";
+      }
+      // A GPU job gets its packages from a setup job (it has no network).
+      const { packages, ...noPackages } = opts;
+      let p = this.prepare(command, { ...noPackages, emulateGpu: m === "cpu" });
+      if (!GPU_CLASSES.includes(p.options.class) && packages?.length) p = this.prepare(command, { ...opts, emulateGpu: m === "cpu" });
+      return split({ ...p.options, image: p.image, command: p.command });
+    };
+    const ready = async (m) => {
+      const body = await bodyFor(m);
+      if (GPU_CLASSES.includes(body.class)) return this.#withPackages(body, plain.packages, libs, plain.image);
+      return [body, ""];
+    };
+    if (mode === "auto") {
+      const info = await this.jobSize();
+      if (gpuPossible(info, plain)) return this.#submitOrFallBack(await ready("gpu"), () => bodyFor("cpu", info), key);
+      return this.#submit(await bodyFor("cpu", info), "", { key, fallback: "no GPU fits this job" + whyNoGpu(info) });
+    }
+    return this.#submit(...(await ready(mode)), { key });
+  }
+
+  /**
+   * Send a POST /v1/jobs body as is, such as one from `prepare` (with `image` and
+   * `command` added) or `plan(...).submit.body`. The idempotency key works as in `run`.
+   */
+  async submit(body, { idempotencyKey, uploads, transport, inputsMode, onTransferNote } = {}) {
+    const key = idempotencyKey != null ? checkIdempotencyKey(idempotencyKey) : newIdempotencyKey();
+    const out = { ...body };
+    const staged = await this.#stageInputs({ uploads, transport, inputsMode, onTransferNote, inputs: out.inputs, projectId: out.project_id });
+    if (staged) Object.assign(out, staged.fields);
+    try {
+      return await this.#submit(out, "", { key });
+    } finally {
+      if (staged?.fields.relay_client_key) this.#relayPlans.delete(staged.fields.relay_client_key);
+    }
+  }
+
+  async #submit(body, setupJob = "", { key = "", fallback = "" } = {}) {
+    const plan = body.relay_client_key ? this.#relayPlans.get(body.relay_client_key) : undefined;
+    if (plan) body = await plan.check(body);
+    const { data: job, headers } = await this.exchange("POST", "/jobs", body, undefined, { idempotencyKey: key || newIdempotencyKey() });
+    if (job && typeof job === "object") {
+      job.replayed = String(headers?.get?.(REPLAYED_HEADER) ?? "").trim().toLowerCase() === "true";
+      if (fallback) job.fallback = fallback;
+      if (setupJob) job.setupJob = setupJob;
+      if (plan && body.transport === "relay" && job.id) {
+        this.#relayPlans.delete(body.relay_client_key);
+        plan.start(job);
+      }
+    }
+    return job;
+  }
+
+  /**
+   * Turn `uploads` into job inputs (`fields`, merged into the submit body) for
+   * `transport` store, relay or auto, as `pgr run --upload --transfer` does. Store: each
+   * upload is uploaded now. Relay: the relay list is fetched and verified, the relays are
+   * ranked, every upload is hashed into the manifest and a key is made for this job; a
+   * durable store copy's artifacts are created now and filled in after the submit. Auto
+   * falls back to the store when the server has relayed transfer off, the list does not
+   * verify, no relay answers, a path cannot be relayed or the job also names stored
+   * artifacts; relay throws then. Null when there is nothing to do.
+   */
+  async #stageInputs({ uploads, transport, inputsMode, onTransferNote, inputs, projectId }) {
+    const t = transport ?? "store";
+    if (!["store", "relay", "auto"].includes(t)) throw new RangeError('transport must be "store", "relay" or "auto"');
+    if (inputsMode != null && t === "store") throw new RangeError('inputsMode goes only with transport "relay" or "auto"');
+    const mode = inputsMode ?? "durable";
+    if (mode !== "durable" && mode !== "direct") throw new RangeError('inputsMode must be "durable" or "direct"');
+    const ups = normalizeUploads(uploads);
+    if (!ups.length) {
+      if (t === "relay") throw new RangeError('transport "relay" streams uploads; this job has none');
+      return null;
+    }
+    const note = (text) => {
+      try {
+        onTransferNote?.(text);
+      } catch { /* a note is best effort */ }
+    };
+    for (const u of ups) {
+      Object.assign(u, u.file != null ? await relay.fileDigest(u.file) : { sha256: await sha256Async(u.data), size: u.data.length });
+      u.name = uploadName(u.base, u.sha256);
+    }
+    const stored = [...(inputs ?? [])];
+    const project = async () => String(projectId ?? (await this.defaultProjectId()));
+    const toStore = async (reason) => {
+      if (reason) {
+        if (t === "relay") throw new PogoroError(0, "relay_unavailable", `transport "relay": ${reason}. Use transport "store" or "auto"`);
+        note(`Sending files through the store: ${reason}.`);
+      }
+      const pid = await project();
+      const added = await this.#storeUploads(pid, ups);
+      return { fields: { project_id: pid, inputs: [...stored, ...added] } };
+    };
+    if (t === "store") return toStore("");
+    if (stored.length) return toStore("a relayed job takes all its inputs through the relay, and this one also names stored artifacts (inputs)");
+    let resp;
+    try {
+      resp = await this.request("GET", "/relays");
+    } catch (e) {
+      if (!(e instanceof PogoroError)) throw e;
+      if (e.status === 404) return toStore("this server does not offer relayed transfer");
+      return toStore(`the relay list could not be fetched (${e.message})`);
+    }
+    let pinned;
+    try {
+      pinned = relay.parsePublicKeys(this.relayPublicKeys);
+    } catch (e) {
+      throw new PogoroError(0, "relay_bad_key", `${e.message}; fix the keys or unset it`);
+    }
+    let list, ranked;
+    try {
+      list = relay.verifyRelayList(resp, pinned);
+    } catch (e) {
+      return toStore(`the relay list did not verify (${e.message})`);
+    }
+    try {
+      ranked = await relay.rankRelays(list, { lookup: this.relayLookup ?? undefined });
+    } catch (e) {
+      return toStore(e.message);
+    }
+    const relayInputs = [];
+    for (const u of ups) {
+      if (!inputPathAllowed(u.path) || u.size > MANIFEST_MAX_FILE_BYTES) return toStore(`the job path ${u.path} cannot be checked against a manifest`);
+      relayInputs.push({ artifact: u.name, path: u.path, size: u.size, sha256: u.sha256 });
+    }
+    let manifest;
+    try {
+      manifest = relay.transferManifest(relayInputs);
+    } catch (e) {
+      return toStore(e.message);
+    }
+    const key = relay.generateKey();
+    const pid = mode === "durable" ? await project() : undefined;
+    const pending = mode === "durable" ? await this.#createStoreCopy(pid, ups) : [];
+    const sender = new relay.RelaySender({
+      api: {
+        ticket: async (id, req) => (await this.exchange("POST", `/jobs/${encodeURIComponent(id)}/relay-ticket`, req, undefined, { timeout: RELAY_TICKET_TIMEOUT_S })).data,
+        report: (id, req) => this.request("POST", `/jobs/${encodeURIComponent(id)}/transfer`, req),
+        job: (id) => this.get(id),
+      },
+      key, mode, manifest, source: relay.sourceOf(ups), ranked, guard: new relay.Guard(list), lookup: this.relayLookup ?? undefined, onNote: note,
+    });
+    const fields = { transport: "relay", inputs_mode: mode, relay_client_key: relay.encodeKey(key.public), inputs: relayInputs };
+    if (pid) fields.project_id = pid;
+    const client = this;
+    this.#relayPlans.set(fields.relay_client_key, {
+      // A body that gained stored inputs on the way (a GPU job's packages) cannot be
+      // relayed: relay refuses, auto sends the files through the store after all.
+      async check(body) {
+        const own = new Set(relayInputs.map((i) => i.path));
+        if ((body.inputs ?? []).every((i) => own.has(i.path))) return body;
+        const why = "a relayed job takes all its inputs through the relay, and this one also names stored artifacts (its packages)";
+        if (t === "relay") throw new PogoroError(0, "relay_unavailable", `transport "relay": ${why}. Use transport "store" or "auto"`);
+        note(`Sending files through the store: ${why}.`);
+        const storePid = String(body.project_id ?? pid ?? (await client.defaultProjectId()));
+        await client.#storeUploads(storePid, ups);
+        const { transport: _t, inputs_mode: _m, relay_client_key: _k, ...rest } = body;
+        return { ...rest, project_id: storePid };
+      },
+      start(job) {
+        const ctl = new AbortController();
+        const run = (async () => {
+          const copy = client.#fillStoreCopy(pending, note, ctl.signal);
+          let result;
+          try {
+            result = await sender.send(job.id, ctl.signal);
+          } catch (e) {
+            const err = e instanceof PogoroError ? e : new PogoroError(0, e?.code ?? "relay_failed", String(e?.message ?? e));
+            result = { path: "none", error: err };
+          }
+          await copy;
+          return result;
+        })();
+        Object.defineProperty(job, "transfer", { value: run, enumerable: false, configurable: true });
+        TRANSFER_STOPS.set(job, () => ctl.abort(new PogoroError(0, "transfer_stopped", "the job's wait ended")));
+      },
+    });
+    return { fields };
+  }
+
+  /** Upload each of `ups` to the store (unless already there, complete) and return their inputs. */
+  async #storeUploads(projectId, ups) {
+    const have = await this.#completeArtifacts(projectId);
+    const out = [];
+    for (const u of ups) {
+      if (!have.has(u.name)) await this.uploadArtifact(projectId, u.name, u.data ?? readLocal(u.file));
+      const input = { artifact: u.name, path: u.path };
+      out.push(inputPathAllowed(u.path) && u.size <= MANIFEST_MAX_FILE_BYTES ? { ...input, size: u.size, sha256: u.sha256 } : input);
+    }
+    return out;
+  }
+
+  /** Names of v1 artifacts in `projectId` whose bytes arrived (they have a digest). */
+  async #completeArtifacts(projectId) {
+    const names = new Set();
+    for (const a of (await this.request("GET", "/artifacts"))?.artifacts ?? []) {
+      if ((a.version ?? "v1") === "v1" && String(a.project_id ?? projectId) === String(projectId) && a.digest) names.add(a.name);
+    }
+    return names;
+  }
+
+  /** Create the durable store copy's artifacts now, so the claim names them; their bytes follow. */
+  async #createStoreCopy(projectId, ups) {
+    const have = await this.#completeArtifacts(projectId);
+    const pending = [];
+    for (const u of ups) {
+      if (have.has(u.name)) continue;
+      pending.push({ u, created: await this.request("POST", "/artifacts", { project_id: projectId, name: u.name, version: "v1" }) });
+    }
+    return pending;
+  }
+
+  /** Upload the durable store copy's bytes; a failure is a note (the relay still sends them). */
+  async #fillStoreCopy(pending, note, signal) {
+    for (const { u, created } of pending) {
+      if (signal.aborted) return;
+      try {
+        await this.#putArtifact(created, u.data ?? readLocal(u.file));
+      } catch (e) {
+        if (!signal.aborted) note(`The store copy of ${u.file ?? u.path} was not uploaded (${e?.message ?? e}); the relay still sends it.`);
+        return;
+      }
+    }
+  }
+
+  /**
+   * Submit a GPU job (`[body, setup job id]`); if the coordinator refuses it for a GPU
+   * reason (no GPU hosts, account not verified for GPUs), cancel its setup job and
+   * submit the CPU fallback instead. A refused submit started nothing, so this never
+   * runs a job twice. The CPU job is a different body, so it gets its own key.
+   */
+  async #submitOrFallBack(gpu, cpuBody, key = "") {
+    key ||= newIdempotencyKey();
+    try {
+      return await this.#submit(gpu[0], gpu[1], { key });
+    } catch (e) {
+      if (!(e instanceof PogoroError) || !gpuRefused(e)) throw e;
+      if (gpu[1]) await this.cancelQuietly(gpu[1]);
+      let body;
+      try {
+        body = await cpuBody();
+      } catch (r) {
+        if (!(r instanceof PogoroError) || r.code !== "gpu_required") throw r;
+        throw new PogoroError(0, r.code, `the GPU job was refused (${e.message}), and ${plainMessage(r)}`, r.details);
+      }
+      return this.#submit(body, "", { key: fallbackIdempotencyKey(key), fallback: `the GPU job was refused (${e.message})` });
+    }
+  }
+
+  /**
+   * `[body, setup job id]`: a GPU job's body with its packages ready, and the id of
+   * the setup job that installs them ("" when they were installed before, or none are
+   * needed). See gpu_setup.js.
+   */
+  async #withPackages(body, packages, libs, image) {
+    const ps = gpuSetup.packageSet(body.image, packages, libs, { knownImage: image == null, arch: body.arch });
+    if (ps === null) return [body, ""];
+    if (body.image === RUNTIMES.cuda.image) {
+      throw new RangeError(`the cuda runtime has no Python, so it cannot take packages (${ps.packages.join(", ")}); use runtime "pytorch" or your own image`);
+    }
+    const project = String(body.project_id || (await this.defaultProjectId()));
+    let setup = "";
+    if (!(await this.#artifactsReady(project, ps.artifacts))) setup = String((await this.#submit(gpuSetup.setupJob(ps, project))).id);
+    return [gpuSetup.addPackages(body, ps, project, setup || null), setup];
+  }
+
+  /** Whether every named artifact exists in the project and its file was written (a job's output is listed from the moment the job starts). */
+  async #artifactsReady(projectId, names) {
+    const found = new Map();
+    for (const a of (await this.request("GET", "/artifacts"))?.artifacts ?? []) {
+      if ((a.version ?? "v1") === "v1" && String(a.project_id ?? projectId) === String(projectId)) found.set(a.name, String(a.id));
+    }
+    if (!names.every((n) => found.has(n))) return false;
+    for (const n of names) {
+      try {
+        const { url } = await this.request("GET", `/artifacts/${encodeURIComponent(found.get(n))}/get`);
+        if (!url) return false;
+        await this.raw(url, { method: "GET", headers: { Range: "bytes=0-0" } });
+      } catch (e) {
+        if (!(e instanceof PogoroError)) return false;
+        if (e.status !== 416) return false; // 416: an empty file, which exists
+      }
+    }
+    return true;
+  }
+
+  /** A failed GPU job whose setup job failed: the setup job's output first, since that is where the reason is. */
+  async #setupOutput(job, result) {
+    if (!job.setupJob) return result;
+    result.job = { ...result.job, setupJob: job.setupJob };
+    if (result.ok) return result;
+    let setup, text;
+    try {
+      setup = await this.get(job.setupJob);
+      if (setup?.status === "succeeded") return result;
+      text = await this.output(job.setupJob);
+    } catch (e) {
+      if (!(e instanceof PogoroError)) throw e;
+      return result;
+    }
+    const head = `pogoro: the setup job ${job.setupJob} that installs this job's packages ${setup.status}:\n${text}\n`;
+    return new Result(result.job, head + result.output, result.truncated);
+  }
+
+  /** The coordinator's public size bounds and prices (GET /v1/job-size), with GPU class prices while GPU jobs are accepted. */
+  async jobSize() {
+    return (await this.request("GET", "/job-size")) ?? {};
+  }
+
+  /**
+   * The Auto pick for a job and its estimated price, without sending it. Only what you
+   * left unset is picked. `plan.submit.body` is what `run(..., { resources: "auto" })`
+   * sends. Reads GET /v1/job-size unless you pass its answer as `jobSize`. Takes
+   * `gpuEnabled` and `emulateGpu` like `run`.
+   */
+  async plan(command, { jobSize, gpuEnabled, emulateGpu = false, ...options } = {}) {
+    const mode = gpuMode(this.gpuEnabled, gpuEnabled, emulateGpu, options.gpu, options);
+    const info = jobSize ?? (await this.jobSize());
+    return autoPlan(info, command, { ...options, gpuMode: mode }, (c, o) => this.prepare(c, o));
+  }
+
+  /** `{ image, command, options }` that `run` would send, without sending it. */
+  prepare(command, options = {}) {
+    const { runtime, image, packages, gpu, installer, jobClass, defaultRuntime, emulateGpu = false, ...rest } = options;
+    const opts = Object.fromEntries(Object.entries(rest).filter(([, v]) => v !== undefined && v !== null));
+    if (jobClass != null) opts.class = jobClass;
+    if (opts.after != null) opts.after = opts.after.map((j) => (typeof j === "object" ? j.id : j));
+    return buildJob(command, { runtime, image, packages, gpu, installer, defaultRuntime: defaultRuntime ?? "node", options: opts, emulateGpu });
+  }
+
+  /**
+   * Run a command, wait for it and return a Result with its output: one call, like
+   * invoking a function. The job is cancelled if the wait times out, the signal aborts,
+   * or the cost passes `maxCostUsd` (checked at each poll). `onLog(text)` gets each log
+   * chunk. Only the last `maxOutputBytes` are kept. A failed job is returned, not thrown;
+   * call `.raiseForStatus()` to throw.
+   */
+  async invoke(command, { timeout = 600, maxCostUsd, maxOutputBytes = 1 << 20, onLog, signal, ...runOptions } = {}) {
+    signal?.throwIfAborted();
+    const job = await this.run(command, runOptions);
+    return this.#finish(job, { timeout, maxCostUsd, maxOutputBytes, onLog, signal });
+  }
+
+  /** Follow a job `run` returned to its Result, keeping what the SDK set on it. */
+  async #finish(job, followOptions) {
+    let r;
+    try {
+      r = await this.follow(job.id, followOptions);
+    } finally {
+      TRANSFER_STOPS.get(job)?.();
+    }
+    if (job.fallback) r.job = { ...r.job, fallback: job.fallback };
+    const out = await this.#setupOutput(job, r);
+    if (job.transfer) out.transfer = await job.transfer;
+    return out;
+  }
+
+  /** Wait for a submitted job while reading its logs; see `invoke`. */
+  async follow(jobId, { timeout = 600, maxCostUsd, maxOutputBytes = 1 << 20, onLog, signal, cancelOnExit = true } = {}) {
+    const limit = maxCostUsd == null ? undefined : Math.round(maxCostUsd * 1e6);
+    const out = [];
+    let seq = 0;
+    const drain = async () => {
+      // Logs are best effort: a failed log read must never cancel or fail the job.
+      try {
+        for await (const c of this.logs(jobId, { afterSeq: seq })) {
+          seq = Math.max(seq, c.seq);
+          onLog?.(c.text);
+          out.push(c.text);
+        }
+      } catch (e) {
+        if (!(e instanceof PogoroError)) throw e;
+      }
+    };
+    let job;
+    try {
+      job = await this.wait(jobId, { timeout, maxCostMicros: limit, onPoll: drain, signal });
+    } catch (e) {
+      if (cancelOnExit && !(e instanceof BudgetExceeded)) await this.cancelQuietly(jobId);
+      throw e;
+    }
+    await drain(); // the last lines can land after the final status
+    const all = out.join("");
+    const raw = new TextEncoder().encode(all);
+    const truncated = raw.length > maxOutputBytes;
+    const text = truncated ? new TextDecoder().decode(raw.subarray(raw.length - maxOutputBytes)).replace(/^\uFFFD+/, "") : all;
+    return new Result(job, text, truncated);
+  }
+
+  /**
+   * Run many jobs, `parallel` at a time, and return their Results in the order given.
+   *
+   *   const results = await c.runMany(Array.from({ length: 20 }, (_, i) => `python score.py --part ${i}`),
+   *     { parallel: 10, gpuEnabled: true, maxCostUsd: 5 });
+   *
+   * Each item is a command, or an object with `command` and settings for that item
+   * only (over the other options, which are `invoke`'s; an item's `maxCostUsd` is
+   * that job's own limit). `timeout` is per job (default 3600 seconds). `maxCostUsd`
+   * caps the total: once the jobs that finished cost more, nothing more starts, the
+   * running ones are cancelled and BudgetExceeded is thrown. A job refused because the
+   * API key is at its limit of jobs at once is submitted again when one finishes, so
+   * `parallel` may be higher than that limit. A failed job is a Result like any
+   * other; an error (a refused submit, a timeout) is thrown after the others are
+   * cancelled, or, with `keepGoing: true`, put in its place while the rest run.
+   * `onDone(index, result)` is called as each one ends, and `onProgress(counts)` each
+   * time a job starts or ends. Aborting `signal` cancels the jobs that started and
+   * throws its reason. An item object may carry its own `idempotencyKey`; an item
+   * submitted again after a key limit keeps it.
+   */
+  async runMany(commands, options = {}) {
+    const items = Array.from(commands);
+    const results = new Array(items.length).fill(null);
+    await this.#runAll(items, options, (i, value) => {
+      results[i] = value;
+    });
+    return results;
+  }
+
+  /**
+   * `runMany`, as an async iterator: each Result as its job ends, in the order they
+   * finish (`result.index` is its place in `commands`).
+   *
+   *   for await (const r of c.runEach(commands, { parallel: 8 })) console.log(r.index, r.output);
+   *
+   * Leaving the loop early (break, return, a throw) cancels the jobs still running and
+   * starts no more. Takes `runMany`'s options; with `keepGoing: true` an error is
+   * yielded in its item's place (with `index`) instead of ending the loop.
+   */
+  async *runEach(commands, options = {}) {
+    const items = Array.from(commands);
+    const ctl = new AbortController();
+    const queue = [];
+    let wake = null, ended = false, failure = null;
+    const engine = this.#runAll(items, { ...options, signal: anySignal([options.signal, ctl.signal]) }, (i, value) => {
+      queue.push(value);
+      wake?.();
+    }).then(
+      () => { ended = true; wake?.(); },
+      (e) => { ended = true; failure = { e }; wake?.(); });
+    try {
+      for (;;) {
+        if (queue.length) {
+          yield queue.shift();
+          continue;
+        }
+        if (ended) {
+          if (failure) throw failure.e;
+          return;
+        }
+        await new Promise((ok) => (wake = ok));
+        wake = null;
+      }
+    } finally {
+      // Left early: stop the rest, and wait until the running jobs are cancelled.
+      if (!ended) ctl.abort();
+      await engine;
+    }
+  }
+
+  /**
+   * The engine of runMany and runEach: runs the items `parallel` at a time and calls
+   * `emit(index, value)` as each one ends, with its Result (or, with keepGoing, its
+   * error). Rejects with the error that stopped it.
+   */
+  async #runAll(items, { parallel = 4, timeout = 3600, maxCostUsd, keepGoing = false, onDone, onProgress, signal, ...runOptions } = {}, emit) {
+    if (!(parallel >= 1)) throw new RangeError("parallel must be at least 1");
+    if (runOptions.idempotencyKey != null && items.length > 1) {
+      throw new RangeError("idempotencyKey names one job: give each item its own in its object");
+    }
+    signal?.throwIfAborted();
+    const limit = maxCostUsd == null ? undefined : Math.round(maxCostUsd * 1e6);
+    // Aborted to stop every item: their waits end and their jobs are cancelled.
+    const stopping = new AbortController();
+    const counts = { total: items.length, done: 0, failed: 0, running: 0, costUsd: 0 };
+    const progress = () => onProgress?.({ ...counts });
+    let spent = 0, stop = null, next = 0;
+
+    const halt = (e) => {
+      if (stop !== null) return;
+      stop = e;
+      stopping.abort();
+    };
+    const onAbort = () => halt(signal.reason);
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    const one = async (i) => {
+      const item = items[i];
+      let opts = { ...runOptions };
+      let cmd = item;
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        const { command, ...own } = item;
+        if (command == null) throw new RangeError(`runMany item ${i} has no command`);
+        cmd = command;
+        opts = { ...opts, ...own };
+      }
+      const { maxCostUsd: perJob, maxOutputBytes, onLog, signal: own, timeout: jobTimeout = timeout, ...submit } = opts;
+      const itemSignal = anySignal([stopping.signal, own]);
+      // One key for every try of this item: a refused submit is not stored, so
+      // trying it again with the same key is a new submit.
+      submit.idempotencyKey ??= newIdempotencyKey();
+      let delay = 1, job;
+      for (;;) {
+        if (stop !== null) return;
+        itemSignal.throwIfAborted();
+        try {
+          job = await this.run(cmd, submit);
+          break;
+        } catch (e) {
+          if (!(e instanceof KeyLimitExceeded) || e.limit !== "concurrent_jobs") throw e;
+          await unlessAborted(this.sleep(delay, itemSignal), itemSignal); // a slot frees when one of ours ends
+          delay = Math.min(delay * 2, 30);
+        }
+      }
+      if (stop !== null) {
+        await this.cancelQuietly(job.id);
+        return;
+      }
+      counts.running++;
+      progress();
+      let r;
+      try {
+        r = await this.#finish(job, { timeout: jobTimeout, maxCostUsd: perJob, maxOutputBytes, onLog, signal: itemSignal });
+      } finally {
+        counts.running--;
+      }
+      r.index = i;
+      spent += r.costMicros;
+      counts.done++;
+      if (!r.ok) counts.failed++;
+      counts.costUsd = spent / 1e6;
+      emit(i, r);
+      onDone?.(i, r);
+      progress();
+      if (limit !== undefined && spent > limit) halt(new BudgetExceeded(r.job, limit));
+    };
+
+    const worker = async () => {
+      while (stop === null && next < items.length) {
+        const i = next++;
+        try {
+          await one(i);
+        } catch (e) {
+          if (stop !== null) return; // stopping: this is the stop's own echo
+          if (!keepGoing) {
+            halt(e);
+            return;
+          }
+          if (e && typeof e === "object") {
+            try { e.index = i; } catch { /* a frozen error keeps no index */ }
+          }
+          counts.done++;
+          counts.failed++;
+          emit(i, e);
+          progress();
+        }
+      }
+    };
+    try {
+      await Promise.all(Array.from({ length: Math.min(parallel, Math.max(1, items.length)) }, worker));
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
+    if (stop !== null) throw stop;
+  }
+
+  /**
+   * Run a local JavaScript or TypeScript file with Node on Linux, and return the job.
+   *
+   *   const job = await c.runFile("score.ts", { args: ["--fast"], cpu: 4 });
+   *
+   * The file and the local files it imports are bundled into one file with esbuild
+   * (an optional peer dependency: `npm install --save-dev esbuild`), which also strips
+   * TypeScript. Imported packages are not bundled: list them in `packages` so the job
+   * installs them. Without esbuild, a file that imports no local file still runs, and
+   * TypeScript is stripped by the runtime where it can (Node 22.13 or newer, Deno,
+   * Bun). `esbuild` passes the module yourself, or `false` to not bundle.
+   *
+   * The result is uploaded once as an artifact named by its content (at most 256 MiB)
+   * and given to the job as an input. `args` follow the file on the command line. The
+   * other options are `run`'s (the runtime is `node` unless you name one).
+   */
+  async runFile(file, { args = [], esbuild, ...options } = {}) {
+    const code = await bundleFile(file, esbuild);
+    if (code.bytes.length > MAX_INPUT_BYTES) {
+      throw new RangeError(`${file} bundles to ${code.bytes.length} bytes; a job input may be at most 256 MiB`);
+    }
+    if (options.transport === "relay" || options.transport === "auto") {
+      // The bundle goes as one more upload, streamed with the others.
+      const path = `${FILE_INPUT_DIR}/${code.name}`;
+      const opts = { ...options, uploads: [...(options.uploads ?? []), { path, data: code.bytes, name: code.name }] };
+      if (opts.runtime == null && opts.image == null) opts.runtime = "node";
+      if (opts.resources != null && opts.sources == null) opts.sources = { [code.name]: code.text };
+      return this.run(["node", path, ...Array.from(args, String)], opts);
+    }
+    const project = String(options.project_id ?? (await this.defaultProjectId()));
+    const digest = await sha256Async(code.bytes);
+    const name = "pgr-file-" + digest.slice(0, 24);
+    if (!(await this.#artifactsReady(project, [name]))) await this.uploadArtifact(project, name, code.bytes);
+    const path = `${FILE_INPUT_DIR}/${code.name}`;
+    // The artifact is named by its content, so these are its bytes whether or not it was uploaded now.
+    const input = await withInputManifest({ artifact: name, path }, code.bytes, digest);
+    const opts = { ...options, project_id: project, inputs: [...(options.inputs ?? []), input] };
+    if (opts.runtime == null && opts.image == null) opts.runtime = "node";
+    // Auto reads the code it runs.
+    if (opts.resources != null && opts.sources == null) opts.sources = { [code.name]: code.text };
+    return this.run(["node", path, ...Array.from(args, String)], opts);
+  }
+
+  /** `runFile`, then wait for the job and return its Result, as `invoke` does. */
+  async invokeFile(file, { timeout = 600, maxCostUsd, maxOutputBytes = 1 << 20, onLog, signal, ...runOptions } = {}) {
+    signal?.throwIfAborted();
+    const job = await this.runFile(file, runOptions);
+    return this.#finish(job, { timeout, maxCostUsd, maxOutputBytes, onLog, signal });
+  }
+
+  /** Cancel, ignoring a refusal (the job may have finished meanwhile). */
+  async cancelQuietly(jobId) {
+    try {
+      await this.cancel(jobId);
+    } catch (e) {
+      if (!(e instanceof PogoroError)) throw e;
+    }
+  }
+
+  get(jobId) {
+    return this.request("GET", `/jobs/${encodeURIComponent(jobId)}`);
+  }
+
+  async cancel(jobId) {
+    await this.request("POST", `/jobs/${encodeURIComponent(jobId)}/cancel`);
+  }
+
+  /** The newest `limit` jobs (the API has no cursor for /jobs). */
+  async list({ limit = 50 } = {}) {
+    const data = await this.request("GET", "/jobs", undefined, { limit });
+    return data?.jobs ?? [];
+  }
+
+  /**
+   * Poll until the job is terminal; the interval grows by `backoff` up to `maxPoll` seconds.
+   * With `maxCostMicros`, a job whose cost passes it is cancelled and BudgetExceeded thrown.
+   * `onPoll(job)` runs after each read. An aborted `signal` stops the wait at once (it does not cancel the job).
+   */
+  async wait(jobId, { timeout = 600, poll = 1, backoff = 1.5, maxPoll = 15, maxCostMicros, onPoll, signal } = {}) {
+    const deadline = performance.now() / 1000 + timeout;
+    for (;;) {
+      signal?.throwIfAborted();
+      const job = await this.get(jobId);
+      if (onPoll) await onPoll(job);
+      if (TERMINAL_STATUSES.has(job.status)) return job;
+      if (maxCostMicros != null && costMicros(job) > maxCostMicros) {
+        await this.cancelQuietly(jobId);
+        throw new BudgetExceeded(job, maxCostMicros);
+      }
+      const now = performance.now() / 1000;
+      if (now >= deadline) throw new WaitTimeout(jobId, job.status);
+      await unlessAborted(this.sleep(Math.min(poll, Math.max(0, deadline - now)), signal), signal);
+      poll = Math.min(maxPoll, poll * backoff);
+    }
+  }
+
+  /**
+   * Every stored log chunk after `afterSeq`, following pages. For a job that ran as
+   * parts every part's lines come merged, each prefixed "[part N] "; `part: N` reads
+   * that part alone.
+   */
+  async *logs(jobId, { afterSeq = 0, limit = 500, part } = {}) {
+    const p = part == null ? undefined : Math.trunc(Number(part));
+    for (;;) {
+      const page = await this.request("GET", `/jobs/${encodeURIComponent(jobId)}/logs`, undefined, { after_seq: afterSeq, limit, part: p });
+      const chunks = page?.chunks ?? [];
+      if (chunks.length === 0) return;
+      yield* chunks;
+      afterSeq = Math.max(page.next_seq ?? 0, chunks[chunks.length - 1].seq);
+    }
+  }
+
+  /** Every stored log line of a job, as one string. */
+  async output(jobId) {
+    let s = "";
+    for await (const c of this.logs(jobId)) s += c.text;
+    return s;
+  }
+
+  // -- account and costs ----------------------------------------------------
+  /** Who this token is (GET /v1/whoami): a quick check that the key works. */
+  async whoami() {
+    return (await this.request("GET", "/whoami")) ?? {};
+  }
+
+  /**
+   * This API key's limits and what it has used (the `key` part of whoami):
+   * monthly_spend_limit_micros, daily_job_limit, concurrent_job_limit, expires_at and
+   * `usage` (spend_this_month_micros, jobs_today, jobs_running, day_resets_at,
+   * month_resets_at). `{}` when signed in as a person, or when the coordinator does not
+   * report key limits.
+   */
+  async keyUsage() {
+    return { ...((await this.whoami())?.key ?? {}) };
+  }
+
+  // -- API keys (needs a person's sign-in or an account:admin key) -----------
+  async listKeys() {
+    return [...((await this.request("GET", "/keys"))?.keys ?? [])];
+  }
+
+  /** Create an API key; the answer holds the secret once, in `token`. `scopes`
+   * default to DEFAULT_KEY_SCOPES (jobs, artifacts, secrets; no account:admin). */
+  async createKey(name, { scopes, monthlySpendLimitUsd, dailyJobLimit, concurrentJobLimit, expiresAt } = {}) {
+    const body = { name };
+    body.scopes = [...(scopes ?? DEFAULT_KEY_SCOPES)];
+    Object.assign(body, keyLimits({ monthlySpendLimitUsd, dailyJobLimit, concurrentJobLimit, expiresAt }));
+    return (await this.request("POST", "/keys", body)) ?? {};
+  }
+
+  /** Change a key's name or limits. Left out: unchanged. 0 (or "" for expiresAt) removes that limit. */
+  async updateKey(keyId, { name, monthlySpendLimitUsd, dailyJobLimit, concurrentJobLimit, expiresAt } = {}) {
+    const body = keyLimits({ monthlySpendLimitUsd, dailyJobLimit, concurrentJobLimit, expiresAt });
+    if (name != null) body.name = name;
+    return (await this.request("PATCH", `/keys/${encodeURIComponent(keyId)}`, body)) ?? {};
+  }
+
+  /** Revoke a key at once; requests that use it then get 401. */
+  async deleteKey(keyId) {
+    await this.request("DELETE", `/keys/${encodeURIComponent(keyId)}`);
+  }
+
+  /** Your account's billing summary in USD micros (GET /v1/billing). A person's sign-in only; API keys get 403. */
+  async billing() {
+    return (await this.request("GET", "/billing")) ?? {};
+  }
+
+  /** Cost of the newest `limit` jobs, from the job list (works with an API key). */
+  async spend({ limit = 50 } = {}) {
+    const jobs = await this.list({ limit });
+    const rows = jobs.map((j) => ({ id: j.id, status: j.status, cost_micros: costMicros(j) }));
+    const total = rows.reduce((a, r) => a + r.cost_micros, 0);
+    return { total_micros: total, total_usd: total / 1e6, jobs: rows };
+  }
+
+  // -- projects and artifacts -------------------------------------------
+  /** Your account's project named "default", else its first project. */
+  async defaultProjectId() {
+    const projects = (await this.request("GET", "/projects"))?.projects ?? [];
+    const p = projects.find((x) => x.name === "default") ?? projects[0];
+    if (!p) throw new PogoroError(0, "no_project", "no project found; your account should have a default project");
+    return String(p.id);
+  }
+
+  /**
+   * Create name@version, PUT `data` to its presigned URL, complete it; returns the id.
+   * When the coordinator advertises `multipart_above_bytes` and `data` is larger, the
+   * bytes go in parts instead (`uploadParts`).
+   */
+  async uploadArtifact(projectId, name, data, { version = "v1" } = {}) {
+    const bytes = toBytes(data);
+    const created = await this.request("POST", "/artifacts", { project_id: projectId, name, version });
+    return this.#putArtifact(created, bytes);
+  }
+
+  /** The bytes of an artifact POST /v1/artifacts created, then its completion; returns the id. */
+  async #putArtifact(created, data) {
+    const bytes = toBytes(data);
+    const above = Number(created.multipart_above_bytes ?? 0);
+    if (above > 0 && bytes.length > above) await this.uploadParts(String(created.id), bytes);
+    else await this.raw(created.put_url, { method: "PUT", headers: created.headers ?? {}, body: bytes });
+    const digest = "sha256:" + (await sha256Async(bytes));
+    await this.request("POST", `/artifacts/${created.id}/complete`, { digest, size_bytes: bytes.length });
+    return String(created.id);
+  }
+
+  /**
+   * Upload `data` to the (not yet completed) artifact `artifactId` in parts, through
+   * POST /v1/artifacts/{id}/multipart: start, then for each part in turn sign a PUT bound
+   * to its length and SHA-256, PUT it with exactly the signed headers and keep its ETag
+   * (a failed PUT is tried twice more, each time with a fresh URL), then complete with
+   * every part. Any failure aborts the upload, so no parts are left behind. Error
+   * messages never carry a presigned URL. `uploadArtifact` calls this when the
+   * coordinator asks for parts; the artifact's own `/complete` is still the caller's.
+   */
+  async uploadParts(artifactId, data) {
+    const bytes = toBytes(data);
+    const size = bytes.length;
+    if (size <= 0) throw new RangeError(`a multipart upload needs at least one byte, got ${size}`);
+    const route = `/artifacts/${encodeURIComponent(artifactId)}/multipart`;
+    const sign = (req) => this.request("POST", route, { ...req, size_bytes: size });
+    const start = await sign({ action: "start" });
+    const uploadId = typeof start?.upload_id === "string" ? start.upload_id : "";
+    try {
+      const partSize = Number(start?.part_size), partCount = Number(start?.part_count);
+      if (!uploadId || !Number.isSafeInteger(partSize) || partSize <= 0 || partSize > MULTIPART_MAX_PART_BYTES ||
+        !Number.isSafeInteger(partCount) || partCount !== Math.ceil(size / partSize)) {
+        throw new PogoroError(0, "decode", "multipart start: the server's part plan does not fit the file");
+      }
+      const done = [];
+      let off = 0;
+      for (let n = 1; n <= partCount; n++) {
+        const part = bytes.subarray(off, Math.min(off + partSize, size));
+        off += part.length;
+        const digest = await sha256Base64Async(part);
+        const etag = await this.#putPart(sign, uploadId, n, digest, part);
+        done.push({ number: n, sha256: digest, etag });
+      }
+      // The file must end exactly where the declared size says.
+      if (off !== size) throw new PogoroError(0, "decode", "multipart upload: the parts do not end at the file's size");
+      await sign({ action: "complete", upload_id: uploadId, parts: done });
+    } catch (e) {
+      if (uploadId) {
+        try {
+          await sign({ action: "abort", upload_id: uploadId });
+        } catch {
+          // The store removes uploads no one aborted (a lifecycle rule).
+        }
+      }
+      throw e;
+    }
+  }
+
+  /** Sign and PUT one part, retrying a failed PUT with a fresh URL; returns its ETag. */
+  async #putPart(sign, uploadId, n, digest, part) {
+    let last;
+    for (let attempt = 0; attempt < MULTIPART_PUT_ATTEMPTS; attempt++) {
+      const signed = await sign({ action: "parts", upload_id: uploadId, parts: [{ number: n, sha256: digest }] });
+      const p = signed?.parts;
+      if (!Array.isArray(p) || p.length !== 1 || Number(p[0]?.number) !== n || typeof p[0]?.url !== "string" || !p[0].url) {
+        throw new PogoroError(0, "decode", `multipart part ${n}: the server signed no URL for it`);
+      }
+      try {
+        return await this.#putSigned(p[0], part);
+      } catch (e) {
+        last = e;
+      }
+    }
+    throw new PogoroError(last?.status ?? 0, "storage", `multipart part ${n}: ${last?.why ?? "PUT failed"}`);
+  }
+
+  // One part to its presigned URL. Throws { status, why } with no URL in it: the URL carries a signature.
+  async #putSigned(p, part) {
+    const headers = {};
+    for (const [k, v] of Object.entries(p.headers ?? {})) {
+      if (k.toLowerCase() === "content-length") {
+        // fetch sends the length of the body itself; it must be the length signed.
+        if (String(v) !== String(part.length)) throw { status: 0, why: "the signed length is not the part's" };
+        continue;
+      }
+      headers[k] = String(v);
+    }
+    let resp;
+    try {
+      resp = await this.fetch(p.url, { method: "PUT", headers, body: part,
+        signal: AbortSignal.timeout(Math.max(this.timeout, MULTIPART_PUT_MIN_TIMEOUT_S) * 1000) });
+    } catch (e) {
+      throw { status: 0, why: `PUT did not complete (${e?.cause?.code ?? e?.name ?? "error"})` };
+    }
+    try {
+      await resp.arrayBuffer();
+    } catch {
+      // The answer's body is not needed.
+    }
+    if (!resp.ok) throw { status: resp.status, why: `PUT status ${resp.status}` };
+    const etag = resp.headers.get("etag");
+    if (!etag) throw { status: 0, why: "PUT answered no ETag" };
+    return etag;
+  }
+
+  /** The id of name@version in `projectId`, or null. */
+  async findArtifact(projectId, name, { version = "v1" } = {}) {
+    const list = (await this.request("GET", "/artifacts"))?.artifacts ?? [];
+    const a = list.find((x) => x.name === name && (x.version ?? "v1") === version && String(x.project_id ?? projectId) === String(projectId));
+    return a ? String(a.id) : null;
+  }
+
+  /** The bytes of an artifact, fetched through its presigned GET URL. */
+  async downloadArtifact(artifactId) {
+    const { url } = await this.request("GET", `/artifacts/${encodeURIComponent(artifactId)}/get`);
+    return this.raw(url, { method: "GET" });
+  }
+
+  // Presigned URLs carry their own authorization: never send the API token there.
+  async raw(url, init) {
+    let resp;
+    try {
+      resp = await this.fetch(url, { ...init, signal: AbortSignal.timeout(this.timeout * 1000) });
+    } catch (e) {
+      throw new PogoroError(0, "connection", String(e?.message ?? e));
+    }
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    if (!resp.ok) throw new PogoroError(resp.status, "storage", new TextDecoder().decode(buf.slice(0, 200)));
+    return buf;
+  }
+
+  // -- marketplace (public read endpoints; mounted when the coordinator enables the marketplace) --
+  /** One page of published tools: { tools, next_cursor? }. */
+  searchTools({ q, category, cursor, limit } = {}) {
+    return this.request("GET", "/marketplace/tools", undefined, { q, category, limit, cursor });
+  }
+
+  /** Every published tool matching the query, following next_cursor. */
+  async *allTools({ q, category, limit } = {}) {
+    let cursor;
+    for (;;) {
+      const page = await this.searchTools({ q, category, cursor, limit });
+      yield* page?.tools ?? [];
+      cursor = page?.next_cursor;
+      if (!cursor || !(page?.tools?.length)) return;
+    }
+  }
+
+  /** One published tool by id or name, with its versions: { tool, versions }. */
+  getTool(idOrName) {
+    return this.request("GET", `/marketplace/tools/${encodeURIComponent(idOrName)}`);
+  }
+
+  /** A short-lived presigned download for a published build. */
+  toolDownload(idOrName, version, { platform } = {}) {
+    return this.request("GET", `/marketplace/tools/${encodeURIComponent(idOrName)}/versions/${encodeURIComponent(version)}/download`, undefined, { platform });
+  }
+}
+
+/**
+ * Apply the Auto rules to a job and price the result. `prepare` is `Client.prepare`.
+ * `gpuMode` is what `gpuMode()` returns: with "cpu" (emulateGpu), or "auto"
+ * (gpuEnabled) when the code uses CUDA but no GPU fits, the job runs on CPUs with the
+ * CUDA fallback (reason `cuda_fallback`).
+ */
+export function autoPlan(info, command, options, prepare) {
+  let { sources, dataBytes = 0, runtime, image, packages, gpu, defaultRuntime = "node", gpuMode: mode, ...rest } = options;
+  if (mode === "gpu" && (gpu == null || gpu === false) && rest.jobClass == null && rest.class == null) {
+    gpu = true;
+    mode = undefined;
+  }
+  const line = typeof command === "string" ? command : Array.from(command).join(" ");
+  const pkgs = [...(packages ?? [])];
+  const explicitClass = rest.jobClass ?? rest.class;
+  const explicitSize = rest.cpu != null || rest.ram_mb != null;
+  let installs = pkgs.length > 0 || (rest.network != null && rest.network !== "none");
+  if (runtime != null && RUNTIMES[runtime]?.packages?.length) installs = true;
+  const sizingFixed = (gpu != null && gpu !== false) || explicitClass != null;
+  // A size you typed means CPUs: Auto then never turns the job into a GPU job.
+  const gpuClasses = sizingFixed || explicitSize || mode === "cpu" ? [] : (info.gpu_classes ?? []);
+  const plan = inferAuto(line, { texts: sources ?? {}, packages: pkgs, installs, dataBytes, defaultRuntime, bounds: info, gpuClasses });
+  if (sizingFixed || explicitSize) plan.problems = plan.problems.filter((p) => p !== "gpu_unpriced");
+
+  const cudaLeft = plan.problems.filter((p) => p === "gpu_needs_network" || p === "gpu_unpriced");
+  const fallback = (mode === "cpu" && !sizingFixed) || (mode === "auto" && !plan.jobClass && cudaLeft.length > 0);
+  if (fallback) {
+    plan.problems = plan.problems.filter((p) => !cudaLeft.includes(p));
+    plan.reasons.push("cuda_fallback");
+    if (runtime == null && image == null) plan.runtime = "pytorch-cpu";
+    if (!explicitSize) {
+      const sized = fallbackSize({}, info);
+      plan.cpu = Math.max(plan.cpu, sized.cpu);
+      plan.ramMb = Math.max(plan.ramMb, sized.ram_mb);
+    }
+  }
+  const final = { ...rest };
+  let runRuntime = runtime, runGpu = gpu;
+  if (runtime == null && image == null) runRuntime = plan.runtime;
+  if (!sizingFixed) {
+    if (plan.jobClass && !explicitSize) runGpu = plan.jobClass;
+    else {
+      if (final.cpu == null) final.cpu = plan.cpu;
+      if (final.ram_mb == null) final.ram_mb = plan.ramMb;
+    }
+  }
+  const kw = { ...final, runtime: runRuntime, image, gpu: runGpu, defaultRuntime, emulateGpu: fallback };
+  // A GPU job gets its packages from a setup job (see Client.run).
+  let prepared = prepare(command, kw);
+  const gpuPackages = GPU_CLASSES.includes(prepared.options.class) ? pkgs : [];
+  if (pkgs.length && !gpuPackages.length) prepared = prepare(command, { ...kw, packages: pkgs });
+  const body = { ...prepared.options, image: prepared.image, command: prepared.command };
+  const timeoutS = Number(body.timeout_s) || 3600;
+  plan.estimate = body.class
+    ? estimateAuto(info, { jobClass: body.class, timeoutS })
+    : estimateAuto(info, { cpu: Number(body.cpu) || 1, ramMb: Number(body.ram_mb) || 2048, timeoutS });
+  plan.submit = { runtime: runRuntime, image: prepared.image, body, packages: gpuPackages };
+  plan.describe = () => describeAuto(plan, formatUsd);
+  return plan;
+}
+
+async function confirmEstimate(plan, onEstimate) {
+  const hook = onEstimate ?? ((p) => console.error(p.describe()));
+  if ((await hook(plan)) === false) {
+    throw new PogoroError(0, "estimate_declined", "onEstimate returned false; the job was not submitted", { plan: plan.describe() });
+  }
+}
+
+// -- runFile -----------------------------------------------------------------------
+// An import, export-from or require of a relative path: a file that needs bundling.
+const LOCAL_IMPORT = /(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)["']\.\.?\//;
+const ESM_SYNTAX = /^\s*(?:import\s*[\w{*"']|export\s)/m;
+
+/** esbuild from this package's folder, else from the current project's; null when neither has it. */
+async function loadEsbuild() {
+  const name = "esbuild"; // a variable, so tools that bundle this SDK leave it alone
+  const pick = (m) => (typeof m?.build === "function" ? m : m?.default);
+  try {
+    return pick(await import(name));
+  } catch { /* not next to this package */ }
+  try {
+    const { createRequire } = needBuiltin("module", "runFile");
+    const path = needBuiltin("path", "runFile"), url = needBuiltin("url", "runFile");
+    const found = createRequire(path.join(globalThis.process.cwd(), "index.js")).resolve(name);
+    return pick(await import(url.pathToFileURL(found).href));
+  } catch {
+    return null;
+  }
+}
+
+/** The `type` of the package.json nearest to `dir` ("" when there is none or it has none). */
+function packageType(fs, path, dir) {
+  for (let d = dir; ; d = path.dirname(d)) {
+    try {
+      return String(JSON.parse(fs.readFileSync(path.join(d, "package.json"), "utf8")).type ?? "");
+    } catch { /* none here */ }
+    if (path.dirname(d) === d) return "";
+  }
+}
+
+/** `{ name, text, bytes }`: the file, bundled with its local imports, as Node runs it. */
+async function bundleFile(file, esbuild) {
+  const fs = needBuiltin("fs", "runFile"), path = needBuiltin("path", "runFile");
+  const abs = path.resolve(String(file));
+  const ext = path.extname(abs).toLowerCase();
+  if (!FILE_EXTS.includes(ext)) throw new RangeError(`runFile runs a .js, .mjs, .cjs, .ts, .mts or .cts file (got ${file})`);
+  const source = fs.readFileSync(abs, "utf8");
+  // Node's rules: .mjs/.mts are modules, .cjs/.cts CommonJS, others follow package.json,
+  // and without a type there, their syntax.
+  let esm;
+  if (ext === ".mjs" || ext === ".mts") esm = true;
+  else if (ext === ".cjs" || ext === ".cts") esm = false;
+  else {
+    const type = packageType(fs, path, path.dirname(abs));
+    esm = type ? type === "module" : ESM_SYNTAX.test(source);
+  }
+  const name = (path.basename(abs, path.extname(abs)).replace(/[^A-Za-z0-9._-]/g, "_") || "main") + (esm ? ".mjs" : ".cjs");
+  const eb = esbuild === undefined ? await loadEsbuild() : esbuild || null;
+  let text;
+  if (eb) {
+    let out;
+    try {
+      out = await eb.build({
+        entryPoints: [abs], bundle: true, write: false, platform: "node", format: esm ? "esm" : "cjs",
+        target: "node22", packages: "external", outfile: name, logLevel: "silent",
+      });
+    } catch (e) {
+      throw new PogoroError(0, "bundle_failed", `esbuild could not bundle ${file}: ${e.message}`);
+    }
+    text = out.outputFiles.find((f) => f.path.endsWith(name))?.text ?? out.outputFiles[0].text;
+  } else {
+    const install = "install esbuild (npm install --save-dev esbuild)";
+    if (LOCAL_IMPORT.test(source)) throw new PogoroError(0, "bundler_missing", `${file} imports other local files, so it must be bundled: ${install}`);
+    if (ext.endsWith("ts")) {
+      // Node 22.13+ and Deno strip types themselves; Bun has its transpiler.
+      const bunTs = globalThis.Bun?.Transpiler && new globalThis.Bun.Transpiler({ loader: "ts" });
+      const strip = builtin("module")?.stripTypeScriptTypes ?? (bunTs ? (s) => bunTs.transformSync(s) : null);
+      if (typeof strip !== "function") throw new PogoroError(0, "bundler_missing", `running TypeScript needs esbuild, or a runtime that strips types (Node.js 22.13 or newer, Deno, Bun): ${install}`);
+      try {
+        text = strip(source);
+      } catch (e) {
+        throw new PogoroError(0, "bundler_missing", `Node's type stripping cannot run ${file} (${e.message}): ${install}`);
+      }
+    } else text = source;
+  }
+  return { name, text, bytes: new TextEncoder().encode(text) };
+}
+
+function toBytes(data) {
+  if (typeof data === "string") return new TextEncoder().encode(data);
+  if (data instanceof Uint8Array) return data;
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  throw new TypeError("data must be a string, Uint8Array or ArrayBuffer");
+}
+
+function errorFrom(status, raw) {
+  try {
+    const e = JSON.parse(raw).error;
+    if (e && typeof e === "object") {
+      let d = e.details && typeof e.details === "object" && !Array.isArray(e.details) ? e.details : {};
+      if (e.limit && !("limit" in d)) d = { ...d, limit: e.limit };
+      const Cls = { key_limit_reached: KeyLimitExceeded, idempotency_key_reused: IdempotencyKeyReused }[e.code] ?? PogoroError;
+      return new Cls(status, String(e.code ?? ""), String(e.message ?? ""), d);
+    }
+  } catch {
+    // fall through
+  }
+  return new PogoroError(status, "unknown", String(raw).slice(0, 200));
+}
+
+function parseRetryAfter(v) {
+  if (v === null || v === undefined) return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.max(0, n) : null;
+}
+
+/**
+ * How a job uses GPU mode: undefined (a plain job), "gpu" (a GPU was named), "cpu"
+ * (the CUDA fallback) or "auto" (a GPU when one fits, else the fallback).
+ * `defaultEnabled` is the client's setting; `gpuEnabled` (per call) wins over it.
+ */
+export function gpuMode(defaultEnabled, gpuEnabled, emulateGpu, gpu, options = {}) {
+  const namedGpu = (gpu != null && gpu !== false) || GPU_CLASSES.includes(options.jobClass || options.class);
+  if (emulateGpu) {
+    if (namedGpu) throw new RangeError("emulateGpu runs on CPUs; leave out gpu and the GPU jobClass");
+    return "cpu";
+  }
+  const enabled = gpuEnabled == null ? Boolean(defaultEnabled) : Boolean(gpuEnabled);
+  if (!enabled) return undefined;
+  return namedGpu ? "gpu" : "auto";
+}
+
+/**
+ * Whether a GPU submit is worth trying: GPU prices are published, the job needs no
+ * network (GPU jobs get none) and is not sized. Packages do not count: a setup job
+ * installs them.
+ */
+function gpuPossible(info, options) {
+  if (!info.gpu_classes?.length) return false;
+  if (options.network != null && options.network !== "none") return false;
+  if (options.cpu != null || options.ram_mb != null) return false;
+  const r = options.runtime != null && Object.hasOwn(RUNTIMES, options.runtime) ? RUNTIMES[options.runtime] : null;
+  return !(r && r.installer && r.packages.length);
+}
+
+function whyNoGpu(info) {
+  if (!info.gpu_classes?.length) return ": Pogoro publishes no GPU price now";
+  return "";
+}
+
+/** Throw before submitting a job that would run on CPUs with a library that needs a real GPU. */
+function refuseCpu(libs) {
+  const need = cudaLibs.needsGpu(libs);
+  if (!need.length) return;
+  const names = need.map((l) => `${l.title} (${l.found.join(", ")})`).join(", ");
+  throw new PogoroError(0, "gpu_required",
+    `${names} ${need.length === 1 ? "needs" : "need"} a real NVIDIA GPU, so this job cannot run on CPUs; run it with gpu: true`,
+    { libraries: need.map((l) => l.id) });
+}
+
+/** An error's message without the "status code: " the constructor puts first. */
+function plainMessage(e) {
+  const head = `${e.status} ${e.code}: `;
+  return e.message.startsWith(head) ? e.message.slice(head.length) : e.message;
+}
+
+function gpuRefused(e) {
+  if (e.status === 403 && e.code === "identity_required") return true;
+  return (e.status === 400 || e.status === 422) && /gpu/i.test(e.message ?? "");
+}
+
+/** 4 CPUs and 8 GiB for GPU code on CPUs, within the coordinator's limits, unless the caller sized the job. */
+function fallbackSize(options, info) {
+  const opts = { ...options };
+  if (opts.cpu != null || opts.ram_mb != null) return opts;
+  let cpu = FALLBACK_CPU, ram = FALLBACK_RAM_MB;
+  const maxCpu = Math.trunc(Number(info.max_cpu) || 0), maxRam = Math.trunc(Number(info.max_ram_mb) || 0);
+  if (maxCpu > 0) cpu = Math.min(cpu, maxCpu);
+  if (maxRam > 0) {
+    const step = Math.trunc(Number(info.ram_step_mb) || 0) || 64;
+    ram = Math.min(ram, Math.floor(maxRam / step) * step);
+  }
+  opts.cpu = cpu;
+  opts.ram_mb = ram;
+  return opts;
+}
+
+/** A fresh random idempotency key (32 hex characters). */
+export function newIdempotencyKey() {
+  return randomHex(16);
+}
+
+/** `key` if it is 1 to 128 characters of A-Z a-z 0-9 _ . : -, else RangeError. */
+export function checkIdempotencyKey(key) {
+  if (typeof key !== "string" || !KEY_RE.test(key)) throw new RangeError("idempotencyKey must be 1 to 128 characters of A-Z a-z 0-9 _ . : -");
+  return key;
+}
+
+/**
+ * The key of the CPU job sent after a GPU submit with `key` was refused: another key,
+ * and the same one each time for the same `key`.
+ */
+export function fallbackIdempotencyKey(key) {
+  if (key.length + 4 <= 128) return key + ":cpu";
+  return sha256Hex(key) + ":cpu";
+}
+
+const SPLIT_OPTIONS = ["splittable", "min_part_ram_mb", "max_parts"];
+const PART_MARKERS = ["pgr_part_index", "pgr_part_count"];
+export const SPLIT_CHOICE_GONE =
+  "parts, splittable, min_part_ram_mb and max_parts are ignored: Pogoro decides on its own whether a job runs as parts, " +
+  "only when no single machine can run it, and only for a program that reads PGR_PART_INDEX or PGR_PART_COUNT";
+let splitWarned = false;
+function warnSplitChoiceGone() {
+  if (splitWarned) return;
+  splitWarned = true;
+  if (typeof console !== "undefined" && console.warn) console.warn("pogoro: " + SPLIT_CHOICE_GONE);
+}
+
+/**
+ * Whether the command or a source text names a part variable (the same rule the
+ * coordinator and the CLI use).
+ */
+export function readsParts(command, sources) {
+  const texts = [Array.isArray(command) ? command.join(" ") : String(command ?? "")];
+  for (const t of Object.values(sources ?? {})) texts.push(String(t));
+  return texts.some((t) => PART_MARKERS.some((m) => t.toLowerCase().includes(m)));
+}
+
+/**
+ * `body` with `splittable` set when the program reads its part and the job is a CPU
+ * size (no class) and not a live session. The part size and count are left to
+ * Pogoro, which splits only when no single machine can run the job.
+ */
+export function markParts(body, partAware) {
+  if (!partAware || body.class || body.interactive) return { ...body };
+  return { ...body, splittable: true };
+}
+
+/**
+ * Deprecated, kept for callers of 0.4: the split fields `run(cmd, { parts: N })` used
+ * to send. `run` no longer sends them; Pogoro chooses the parts.
+ */
+export function splitFields(parts, ramMb, minPartRamMb) {
+  if (!Number.isInteger(parts) || parts < 2) {
+    throw new RangeError("parts must be a whole number from 2 (the coordinator's limit is in jobSize().max_parts)");
+  }
+  const ram = Math.trunc(Number(ramMb) || SPLIT_DEFAULT_RAM_MB);
+  const min = minPartRamMb ?? Math.max(SPLIT_MIN_PART_RAM_MB, Math.floor(ram / parts / 64) * 64);
+  if (min * 2 > ram) throw new RangeError(`ram_mb ${ram} is too small to split: each part needs at least ${min} MB; raise ram_mb`);
+  return { splittable: true, max_parts: parts, min_part_ram_mb: Math.trunc(min) };
+}
+
+function keyLimits({ monthlySpendLimitUsd, dailyJobLimit, concurrentJobLimit, expiresAt }) {
+  const out = {};
+  if (monthlySpendLimitUsd != null) out.monthly_spend_limit_micros = Math.round(monthlySpendLimitUsd * 1e6);
+  if (dailyJobLimit != null) out.daily_job_limit = Math.trunc(dailyJobLimit);
+  if (concurrentJobLimit != null) out.concurrent_job_limit = Math.trunc(concurrentJobLimit);
+  if (expiresAt != null) out.expires_at = expiresAt;
+  return out;
+}
+
+// -- module-level helpers -------------------------------------------------------
+let shared = null;
+
+/** The Client the module-level helpers use, created on first use. */
+export function getDefaultClient() {
+  shared ??= new Client();
+  return shared;
+}
+
+/** Use `client` for the module-level helpers (null: find one again on next use). */
+export function setDefaultClient(client) {
+  shared = client;
+}
+
+/** `Client.run` on the default client. */
+export function run(command, options) {
+  return getDefaultClient().run(command, options);
+}
+
+/** `Client.invoke` on the default client: run, wait, return the output. */
+export function invoke(command, options) {
+  return getDefaultClient().invoke(command, options);
+}
+
+/** `Client.runMany` on the default client: run many jobs, `parallel` at a time. */
+export function runMany(commands, options) {
+  return getDefaultClient().runMany(commands, options);
+}
+
+/** `Client.runEach` on the default client: each Result as its job ends. */
+export function runEach(commands, options) {
+  return getDefaultClient().runEach(commands, options);
+}
+
+/** `Client.runFile` on the default client: bundle a local file and run it with Node. */
+export function runFile(file, options) {
+  return getDefaultClient().runFile(file, options);
+}
+
+/** `Client.invokeFile` on the default client: runFile, wait, return the output. */
+export function invokeFile(file, options) {
+  return getDefaultClient().invokeFile(file, options);
+}
+
+// -- JavaScript functions as jobs -------------------------------------------------
+/** A remote function failed: `code` is remote_exception, result_missing or result_not_json. */
+export class RemoteError extends PogoroError {
+  constructor(code, message, details = {}) {
+    super(0, code, message, details);
+    this.name = "RemoteError";
+    this.remoteType = details.type ?? "";
+    this.remoteStack = details.stack ?? "";
+  }
+}
+
+function remoteProgram(source, args, tag) {
+  // JSON is valid JavaScript, so the arguments are embedded as a literal. The result is
+  // printed on its own line after a per-call tag, and read back from the job's logs.
+  return `const T=${JSON.stringify(tag)};const say=(o)=>process.stdout.write("\\n"+T+" "+JSON.stringify(o)+"\\n");
+(async()=>{let v;try{const f=(${source});v=await f(...${JSON.stringify(args)});}
+catch(e){say({ok:false,error:{type:String(e?.name??"Error"),message:String(e?.message??e).slice(0,4000),stack:String(e?.stack??"").slice(-8000)}});return;}
+let out;try{out=JSON.stringify({ok:true,value:v===undefined?null:v});}catch(e){say({ok:false,error:{code:"result_not_json",message:String(e?.message??e)}});return;}
+process.stdout.write("\\n"+T+" "+out+"\\n");})();`;
+}
+
+function functionSource(fn) {
+  if (typeof fn !== "function") throw new TypeError("remote() takes a function");
+  const src = Function.prototype.toString.call(fn);
+  if (/\{\s*\[native code\]\s*\}\s*$/.test(src)) throw new RangeError("built-in and bound functions cannot run remotely");
+  if (/^class\b/.test(src)) throw new RangeError("classes cannot run remotely; pass a function");
+  // A method shorthand (`name() {}`) is not an expression on its own.
+  if (!/^(async\s+)?(function\b|\(|[A-Za-z_$][\w$]*\s*=>)/.test(src)) {
+    throw new RangeError("pass a function declaration, function expression or arrow function, not a method");
+  }
+  return src;
+}
+
+/**
+ * Run a JavaScript function as a job when it is called.
+ *
+ *   const add = remote((a, b) => a + b);
+ *   await add(2, 3);                       // 5, computed on a remote host
+ *   const sum = remote(async (xs) => {
+ *     const _ = (await import("lodash")).default;
+ *     return _.sum(xs);
+ *   }, { packages: ["lodash@4"] });
+ *
+ * The function is shipped as source: it must not use variables from outside its own
+ * body (import what it needs inside it). Arguments and the return value must be JSON.
+ * Options are `invoke` options (runtime, image, packages, gpu, cpu, timeout, maxCostUsd,
+ * client, ...). The default runtime is `node`. Your code and arguments run on
+ * third-party hosts: never pass secrets as arguments.
+ */
+export function remote(fn, options = {}) {
+  const source = functionSource(fn);
+  const { client, ...opts } = options;
+  for (const name of ["parts", "idempotencyKey"]) {
+    // Each call is its own job, so neither can apply to a call.
+    if (opts[name] != null) throw new RangeError(`${name} does not apply to a remote function; use client.run`);
+  }
+  const call = async (...args) => {
+    let json;
+    try {
+      json = JSON.stringify(args);
+    } catch (e) {
+      throw new TypeError(`arguments must be JSON: ${e.message}`);
+    }
+    if (JSON.stringify(JSON.parse(json)) !== json) throw new TypeError("arguments must be JSON");
+    const tag = "__pgr_result_" + randomHex(8) + "__";
+    const c = client ?? getDefaultClient();
+    const res = await c.invoke(["node", "-e", remoteProgram(source, JSON.parse(json), tag)], {
+      runtime: opts.image == null && opts.runtime == null ? "node" : opts.runtime,
+      maxOutputBytes: 8 << 20,
+      // Auto reads the function's own source.
+      ...(opts.resources != null ? { sources: { "function.js": source } } : {}),
+      ...opts,
+    });
+    const line = res.output.split("\n").reverse().find((l) => l.startsWith(tag + " "));
+    if (line === undefined) {
+      throw new RemoteError("result_missing", `job ${res.job.id} ended ${res.job.status} without a result` +
+        (res.job.failure_reason ? `: ${res.job.failure_reason}` : ""), { job_id: res.job.id, status: res.job.status });
+    }
+    let env;
+    try {
+      env = JSON.parse(line.slice(tag.length + 1));
+    } catch {
+      throw new RemoteError("result_missing", "the job wrote an unreadable result", { job_id: res.job.id });
+    }
+    if (!env?.ok) {
+      const err = env?.error ?? {};
+      throw new RemoteError(err.code ?? "remote_exception", (err.type ? `${err.type}: ` : "") + (err.message ?? "the remote call failed"),
+        { ...err, job_id: res.job.id });
+    }
+    return env.value;
+  };
+  call.local = fn;
+  return call;
+}
