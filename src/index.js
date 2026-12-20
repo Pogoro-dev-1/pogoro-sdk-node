@@ -16,7 +16,7 @@ export { part, myShare, shareBounds } from "./parts.js";
 export { cudaLibs, gpuSetup };
 export { verifyRelayList, RelayError, PUBLIC_KEYS_ENV as RELAY_PUBLIC_KEYS_ENV } from "./relay.js";
 
-export const VERSION = "0.4.0";
+export const VERSION = "0.4.1";
 export const PRODUCTION_COORDINATOR = "https://pogoro.net";
 export const TERMINAL_STATUSES = new Set(["succeeded", "failed", "cancelled", "lost", "preempted"]);
 const RETRY_STATUSES = new Set([429, 502, 503, 504]);
@@ -1592,10 +1592,66 @@ export class Client {
     return a ? String(a.id) : null;
   }
 
-  /** The bytes of an artifact, fetched through its presigned GET URL. */
-  async downloadArtifact(artifactId) {
+  /** GET /v1/artifacts: every artifact the key can see (`{ id, name, version, digest, size_bytes, ... }`). */
+  async listArtifacts() {
+    return (await this.request("GET", "/artifacts"))?.artifacts ?? [];
+  }
+
+  /** GET /v1/artifacts/{id}: one artifact, with its `digest` and `size_bytes` once complete. */
+  getArtifact(artifactId) {
+    return this.request("GET", `/artifacts/${encodeURIComponent(artifactId)}`);
+  }
+
+  /**
+   * The bytes of an artifact, fetched through its presigned GET URL. With `verify: true`
+   * the artifact's recorded size and SHA-256 are read first and the bytes checked
+   * against them (PogoroError code `artifact_mismatch` when they differ).
+   */
+  async downloadArtifact(artifactId, { verify = false } = {}) {
+    const want = verify ? await this.getArtifact(artifactId) : null;
     const { url } = await this.request("GET", `/artifacts/${encodeURIComponent(artifactId)}/get`);
-    return this.raw(url, { method: "GET" });
+    const bytes = await this.raw(url, { method: "GET" });
+    if (want) checkArtifact(artifactId, want, bytes.length, await sha256Async(bytes));
+    return bytes;
+  }
+
+  /**
+   * Stream an artifact to the local file `file` (Node, Bun, Deno), without holding it in
+   * memory, and return `{ path, size, sha256 }`. By default (`verify: true`) its recorded
+   * size and SHA-256 are checked; on a difference, or any failure, the partial file is
+   * removed. The file is written next to `file` first and renamed into place at the end.
+   */
+  async saveArtifact(artifactId, file, { verify = true } = {}) {
+    const fs = needBuiltin("fs", "saveArtifact"), crypto = needBuiltin("crypto", "saveArtifact");
+    const want = verify ? await this.getArtifact(artifactId) : null;
+    const { url } = await this.request("GET", `/artifacts/${encodeURIComponent(artifactId)}/get`);
+    const resp = await this.#transfer(url, { method: "GET" });
+    if (!resp.ok) {
+      const buf = await readBody(resp, this.#idleMs(), resp.abortTransfer);
+      throw new PogoroError(resp.status, "storage", new TextDecoder().decode(buf.slice(0, 200)));
+    }
+    const tmp = `${file}.pgr-${randomHex(6)}.part`;
+    const out = fs.createWriteStream(tmp, { flags: "wx", mode: 0o600 });
+    const opened = new Promise((ok, fail) => { out.once("open", ok); out.once("error", fail); });
+    const h = crypto.createHash("sha256");
+    let size = 0;
+    try {
+      await opened;
+      await readBody(resp, this.#idleMs(), resp.abortTransfer, async (chunk) => {
+        h.update(chunk);
+        size += chunk.length;
+        if (!out.write(chunk)) await new Promise((ok, fail) => { out.once("drain", ok); out.once("error", fail); });
+      });
+      await new Promise((ok, fail) => out.end((e) => (e ? fail(e) : ok())));
+      const sha256 = h.digest("hex");
+      if (want) checkArtifact(artifactId, want, size, sha256);
+      fs.renameSync(tmp, file);
+      return { path: file, size, sha256 };
+    } catch (e) {
+      out.destroy();
+      try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
+      throw e;
+    }
   }
 
   // Presigned URLs carry their own authorization: the API token is never sent there, and
@@ -1845,8 +1901,13 @@ function errorFrom(status, raw) {
  * The whole body of `resp`, giving up (through `abort`) when no bytes arrive for
  * `idleMs`. A body that keeps moving has no time limit.
  */
-async function readBody(resp, idleMs, abort) {
-  if (!resp.body?.getReader) return new Uint8Array(await resp.arrayBuffer());
+async function readBody(resp, idleMs, abort, sink) {
+  if (!resp.body?.getReader) {
+    const all = new Uint8Array(await resp.arrayBuffer());
+    if (!sink) return all;
+    await sink(all);
+    return new Uint8Array(0);
+  }
   const reader = resp.body.getReader();
   const chunks = [];
   let size = 0, timer, idle = false;
@@ -1869,6 +1930,11 @@ async function readBody(resp, idleMs, abort) {
       }
       if (idle) break;
       if (r.done) break;
+      if (sink) {
+        clearTimeout(timer); // a slow disk is not a stalled transfer
+        await sink(r.value);
+        continue;
+      }
       chunks.push(r.value);
       size += r.value.length;
     }
@@ -1917,6 +1983,21 @@ class OutputTail {
     if (this.size <= this.max) return [all, this.dropped];
     const raw = new TextEncoder().encode(all);
     return [new TextDecoder().decode(raw.subarray(raw.length - this.max)).replace(/^\uFFFD+/, ""), true];
+  }
+}
+
+/** Throws artifact_mismatch when `size` or `sha256` (hex) differ from what the artifact record holds. */
+function checkArtifact(id, rec, size, sha256) {
+  const wantSize = rec?.size_bytes;
+  const digest = String(rec?.digest ?? "");
+  if (typeof wantSize === "number" && wantSize !== size) {
+    throw new PogoroError(0, "artifact_mismatch", `artifact ${id}: got ${size} bytes, its record says ${wantSize}`, { artifact_id: id });
+  }
+  if (digest.startsWith("sha256:") && digest.slice(7).toLowerCase() !== sha256) {
+    throw new PogoroError(0, "artifact_mismatch", `artifact ${id}: its SHA-256 is not the one recorded`, { artifact_id: id });
+  }
+  if (!digest && typeof wantSize !== "number") {
+    throw new PogoroError(0, "artifact_mismatch", `artifact ${id} has no recorded size or digest (not complete?)`, { artifact_id: id });
   }
 }
 

@@ -76,3 +76,7 @@ const plan2 = autoPlan(info, "python a.py", { gpuMode: "auto" }, (cmd, o) => c2.
 const line: string = describeAuto(plan2, (m) => `$${m / 1e6}`);
 // @ts-expect-error gpuMode is gpu, cpu or auto
 autoPlan(info, "x", { gpuMode: "tpu" }, (cmd, o) => c2.prepare(cmd, o));
+const arts = await c2.listArtifacts();
+const dg: string = arts[0].digest;
+const saved: { path: string; size: number; sha256: string } = await c2.saveArtifact("a1", "/tmp/x", { verify: true });
+const bytes2: Uint8Array = await c2.downloadArtifact("a1", { verify: true });

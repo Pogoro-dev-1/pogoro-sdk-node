@@ -1,6 +1,6 @@
 {
   "name": "pogoro",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Node SDK for Pogoro: run commands and JavaScript functions on remote CPUs and GPUs with one call.",
   "type": "module",
   "license": "Apache-2.0",
@@ -54,9 +54,17 @@
     },
     "./package.json": "./package.json"
   },
+  "sideEffects": [
+    "./src/node.js",
+    "./src/platform.js",
+    "./dist/cjs/*.cjs"
+  ],
   "files": [
     "src",
+    "!src/accel_shim.b64",
+    "!src/cuda_libs.json",
     "dist",
+    "SECURITY.md",
     "README.md",
     "CHANGELOG.md"
   ],
@@ -68,7 +76,8 @@
     "test": "node --test test/*.test.js",
     "test:bun": "bun test test/",
     "test:deno": "deno test --allow-all --no-check test/",
-    "test:types": "tsc -p test/types"
+    "test:types": "tsc -p test/types",
+    "prepublishOnly": "node scripts/build.mjs --check && npm test && npm run test:types"
   },
   "keywords": [
     "pogoro",

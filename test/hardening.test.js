@@ -349,3 +349,40 @@ test("a relayed send that never finds a host ends with relay_timeout", async () 
   });
   await assert.rejects(sender.send("j1"), (e) => e.code === "relay_timeout");
 });
+
+// -- artifact downloads ---------------------------------------------------------------
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createHash } from "node:crypto";
+
+function artifactServer(body, rec) {
+  return stub((m, p, init, u) => {
+    if (p === "/artifacts/a1") return json(200, rec);
+    if (p === "/artifacts/a1/get") return json(200, { url: "https://storage.example/blob" });
+    if (u.host === "storage.example") return new Response(body);
+  });
+}
+const hex = (b) => createHash("sha256").update(b).digest("hex");
+
+test("downloadArtifact verify checks the recorded size and digest", async () => {
+  const data = new TextEncoder().encode("hello");
+  let { c } = artifactServer(data, { id: "a1", digest: "sha256:" + hex(data), size_bytes: 5 });
+  assert.equal(new TextDecoder().decode(await c.downloadArtifact("a1", { verify: true })), "hello");
+  ({ c } = artifactServer(data, { id: "a1", digest: "sha256:" + hex("other"), size_bytes: 5 }));
+  await assert.rejects(c.downloadArtifact("a1", { verify: true }), (e) => e.code === "artifact_mismatch");
+  assert.equal((await c.downloadArtifact("a1")).length, 5); // no verify: as before
+});
+
+test("saveArtifact streams to a file, and leaves nothing behind on a mismatch", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pgr-save-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const data = new Uint8Array(300_000).map((_, i) => i % 251);
+  let { c } = artifactServer(data, { id: "a1", digest: "sha256:" + hex(data), size_bytes: data.length });
+  const out = await c.saveArtifact("a1", join(dir, "m.bin"));
+  assert.deepEqual([out.size, out.sha256], [data.length, hex(data)]);
+  assert.deepEqual(new Uint8Array(readFileSync(join(dir, "m.bin"))), data);
+  ({ c } = artifactServer(data, { id: "a1", digest: "sha256:" + hex(data), size_bytes: 1 }));
+  await assert.rejects(c.saveArtifact("a1", join(dir, "bad.bin")), (e) => e.code === "artifact_mismatch");
+  assert.deepEqual(readdirSync(dir), ["m.bin"]);
+});

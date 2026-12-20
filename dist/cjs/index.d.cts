@@ -540,7 +540,13 @@ export class Client {
   /** Upload to a not yet completed artifact in parts (POST /v1/artifacts/{id}/multipart); aborts the upload on any failure. */
   uploadParts(artifactId: string, data: string | Uint8Array | ArrayBuffer): Promise<void>;
   findArtifact(projectId: string, name: string, opts?: { version?: string }): Promise<string | null>;
-  downloadArtifact(artifactId: string): Promise<Uint8Array>;
+  /** Every artifact the key can see. */
+  listArtifacts(): Promise<Artifact[]>;
+  getArtifact(artifactId: string): Promise<Artifact>;
+  /** With `verify`, the bytes are checked against the artifact's recorded size and SHA-256 (code `artifact_mismatch`). */
+  downloadArtifact(artifactId: string, opts?: { verify?: boolean }): Promise<Uint8Array>;
+  /** Stream an artifact to a local file (Node, Bun, Deno); checks its size and SHA-256 unless `verify: false`. */
+  saveArtifact(artifactId: string, file: string, opts?: { verify?: boolean }): Promise<{ path: string; size: number; sha256: string }>;
   searchTools(opts?: { q?: string; category?: string; cursor?: string; limit?: number }): Promise<MarketplaceToolListResponse>;
   allTools(opts?: { q?: string; category?: string; limit?: number }): AsyncGenerator<MarketplaceTool>;
   getTool(idOrName: string): Promise<MarketplaceToolDetail>;
