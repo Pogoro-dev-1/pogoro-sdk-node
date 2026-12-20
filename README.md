@@ -31,6 +31,15 @@ yourself (`new Client({ token: env.PGR_API_KEY })`); `runFile` there throws a
 clear error. The CommonJS and ESM builds are separate copies, so load the
 package one way in a program if you compare errors with `instanceof`.
 
+### Browsers
+
+Do not use the SDK in a web page. An API key in a page can be read by anyone
+who opens it, so call Pogoro from your server instead. In a page (`window` and
+`document` both exist), `new Client()` throws `browser_refused`. To allow it,
+pass `dangerouslyAllowBrowser: true`, and only when the key is the user's own,
+such as a local tool they run themselves. Web workers, service workers and
+edge runtimes are not affected.
+
 ## Sign in
 
 Create an API key on your account page (`https://pogoro.net/account`) and set it:
@@ -148,6 +157,10 @@ const sum = remote(async (xs) => {
   that ends without a result gives `result_missing`.
 - The result travels in the job's log, so keep it small; use artifacts for
   large data.
+- The function's source and its JSON arguments travel in the job's command
+  line, as one argument, and a job's command argument holds about 4 KiB. Pass
+  larger inputs as `uploads` or artifacts, and send only their paths or ids as
+  arguments.
 - Options are the `invoke` options, plus `client`.
 - In TypeScript the remote function keeps the function's types:
   `remote((a: number, b: number) => a + b)` is
@@ -167,7 +180,9 @@ console.log(r.output);
 
 - The file and the local files it imports are bundled into one file with
   [esbuild](https://esbuild.github.io), which also strips TypeScript. esbuild is
-  an optional peer dependency: `npm install --save-dev esbuild`.
+  an optional peer dependency: `npm install --save-dev esbuild`. It is found
+  as this package resolves it, never from the current directory; to use
+  another copy, pass the module as the `esbuild` option.
 - Packages it imports are not bundled: list them in `packages` and the job
   installs them.
 - Without esbuild, a file that imports no other local file still runs, and
@@ -243,11 +258,19 @@ stays `"store"`.
   rejects: `path` is `relay`, `store` (the host takes the durable copy), `done`
   (the job took no more inputs) or `none` with `error` (`input_digest_mismatch`
   when a file changed after it was hashed, `inputs_unavailable` for a direct
-  send no relay could carry). `invoke` waits for it and puts it on
+  send no relay could carry, `relay_timeout` after 6 hours in all). A relay
+  stream where nothing moves for 60 s is dropped and the next relay tried. `invoke` waits for it and puts it on
   `result.transfer`. A Node process stays up until the send ends.
   `onTransferNote` gets notes along the way.
 - QUIC is not used: every relay also takes TLS 1.3 on TCP. Job outputs
   still come back through the store.
+- **What to trust.** The relay list's signature adds trust only when you pin
+  the key (`PGR_RELAY_TICKET_PUBLIC_KEYS` or `relayPublicKeys`). Without it, the
+  SDK checks the list against the key the same server names, which guards
+  against a bad relay but not against the server. The host's key (`peer_key`)
+  also comes from the coordinator. So end-to-end encryption protects your files
+  from relays, not from the coordinator. See
+  [SECURITY.md](https://github.com/Pogoro-dev-1/pogoro-sdk-node/blob/main/SECURITY.md).
 
 ## Auto size
 
@@ -362,6 +385,21 @@ NVIDIA GPUs, and makes the job fit them:
   `gpu_required`), and with `gpuEnabled: true` a refused GPU throws the same
   error instead of falling back. Run such a job with `gpu: true`.
 
+**GPU setup jobs.** A GPU job has no network, so its packages are installed
+by a setup job it waits for (`job.setupJob`), and saved as two artifacts in
+your project that later GPU jobs with the same packages reuse.
+
+- The setup job's idempotency key is the job's key plus `:setup`.
+- Jobs on one client that need the same packages share one setup job while it
+  runs.
+- The setup job is cancelled only when this client started it and no
+  submitted job waits for it.
+- If you retry with your own `idempotencyKey` after the setup job has
+  finished, the retry gets `IdempotencyKeyReused`; the first job still stands.
+- Reuse goes by artifact name: anyone who can write artifacts in your project
+  can change what later GPU jobs unpack. See
+  [SECURITY.md](https://github.com/Pogoro-dev-1/pogoro-sdk-node/blob/main/SECURITY.md).
+
 `cudaLibs.detect(command, files, packages)` shows what was found (`files` is
 `{ path: source }` or paths to read), and `cudaLibs.table()` lists every
 library.
@@ -475,7 +513,8 @@ job.replayed;  // true when this key had already made this job
   throws `IdempotencyKeyReused` and submits nothing.
 - A refused submit (a 4xx) is not kept, so its key can be used again.
 - When a GPU submit is refused and the job goes to CPUs, the CPU job is sent
-  with the key plus `:cpu`.
+  with the same key: a refused submit is not kept. If the key already ran on
+  CPUs, the retry replays that job.
 - In `runMany`, give each item its own key in its object.
 - `c.submit(body, { idempotencyKey })` sends a body from `prepare` or `plan`
   the same way.
@@ -517,20 +556,30 @@ pass it by one read's worth before it is cancelled; it throws `BudgetExceeded`.
 
 ## Timeouts, cancels and failures
 
-- `invoke` cancels the job when the wait times out (`WaitTimeout`), when its
-  `signal` aborts, or when it passes `maxCostUsd`. Cancelling a job that
-  already finished is not an error.
+- `invoke` (and `follow` and `runMany`) cancels the job only when the wait
+  times out (`WaitTimeout`), when its `signal` aborts, or when it passes
+  `maxCostUsd`. `cancelOnExit: false` on `follow` leaves the job running in the
+  first two cases. Cancelling a job that already finished is not an error.
+- A failed status read never cancels a job. A dropped connection, a timeout, a
+  429 or a 5xx is retried at the next poll, with backoff, until the wait's
+  `timeout`. Any other failed read (401, 403, 404) is thrown, and the job is
+  left as it is. In `runMany`, one item's outage stops nothing.
 - A failed job is returned, not thrown: check `r.ok` or call
-  `r.raiseForStatus()`. `r.output` keeps the last 1 MiB (`maxOutputBytes`);
-  `r.truncated` says when it was cut.
+  `r.raiseForStatus()`. `r.output` keeps the last 1 MiB (`maxOutputBytes`),
+  and no more is held in memory while the logs arrive; `r.truncated` says when
+  it was cut.
+- API requests never follow redirects: a 3xx throws `PogoroError` with code
+  `redirect_refused`, naming where it pointed.
+- Presigned storage transfers (artifacts, uploads) have no time cap while they
+  move, and are given up after `transferTimeout` seconds (default 60) with no
+  progress. Their URLs must be https, and they never receive your key.
 - A failed log read never fails or cancels the job.
 - Reads are retried on 429, 502, 503 and 504 and on connection errors, with
-  backoff that honors `Retry-After`. Submits are retried the same way (and on
+  backoff that honors `Retry-After` up to `retryMax` (default 10 s). Submits are retried the same way (and on
   500), with one idempotency key for all tries, so a retry never starts the job
   twice (see Retry-safe submits). A 429 for a limit (`key_limit_reached`,
   `quota_exceeded`) is never retried.
-- Mistakes the client can see (an empty command, an unknown runtime, `parts`
-  with a GPU, ...) throw `RangeError` or `TypeError` before anything is sent.
+- Mistakes the client can see (an empty command, an unknown runtime, ...) throw `RangeError` or `TypeError` before anything is sent.
 
 ## Errors
 
@@ -538,18 +587,13 @@ API errors are `PogoroError` (`status`, `code`, `message`, `details`).
 `WaitTimeout`, `JobFailed`, `BudgetExceeded`, `KeyLimitExceeded`,
 `IdempotencyKeyReused` and `RemoteError` extend it.
 
-## Moving from the old SDK
-
-The package is `pogoro` and the error class is `PogoroError`; the old package
-name, error class name, environment variable prefix and settings folder are
-gone (use `PGR_...` and `pgr login`). `c.run(image, command, options)` still
-works, as does `new Client(baseUrl, token, opts)`. Change the import to
-`pogoro`, and drop the image where a runtime fits.
-
 ## Also here
 
-Artifacts (`uploadArtifact`, `findArtifact`, `downloadArtifact` through
-presigned URLs, which never receive your key) and the marketplace reads
+Artifacts (`uploadArtifact`, `listArtifacts`, `getArtifact`, `findArtifact`,
+`downloadArtifact` through presigned URLs, which never receive your key;
+`downloadArtifact(id, { verify: true })` checks the bytes against the recorded
+size and SHA-256, and `saveArtifact(id, file)` streams to a file and checks them
+by default) and the marketplace reads
 (`searchTools`, `allTools`, `getTool`, `toolDownload`). When the coordinator
 asks for it (`multipart_above_bytes`), `uploadArtifact` sends a larger file in
 parts (`uploadParts`): each part's PUT is bound to its length and SHA-256, a
@@ -594,4 +638,7 @@ for byte. `auto_cases.json` comes from the same place.
 
 ## License
 
-Apache License 2.0; see `LICENSE`.
+Apache License 2.0; see [LICENSE](https://github.com/Pogoro-dev-1/pogoro-sdk-node/blob/main/LICENSE). Security
+reports: see [SECURITY.md](https://github.com/Pogoro-dev-1/pogoro-sdk-node/blob/main/SECURITY.md). Contributing: see
+[CONTRIBUTING.md](https://github.com/Pogoro-dev-1/pogoro-sdk-node/blob/main/CONTRIBUTING.md). Changes: see
+[CHANGELOG.md](https://github.com/Pogoro-dev-1/pogoro-sdk-node/blob/main/CHANGELOG.md).
