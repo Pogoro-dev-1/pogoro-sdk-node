@@ -158,8 +158,8 @@ const sum = remote(async (xs) => {
 - The result travels in the job's log, so keep it small; use artifacts for
   large data.
 - The function's source and its JSON arguments travel in the job's command
-  line, as one argument, and a job's command argument holds about 4 KiB. Pass
-  larger inputs as `uploads` or artifacts, and send only their paths or ids as
+  line, as one argument, and a job's command has a size limit. Pass large
+  inputs as `uploads` or artifacts, and send only their paths or ids as
   arguments.
 - Options are the `invoke` options, plus `client`.
 - In TypeScript the remote function keeps the function's types:

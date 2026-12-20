@@ -97,6 +97,23 @@ test("presigned URLs: https only (loopback aside), and never the API key", async
   assert.equal(blobs.at(-1).Range, "bytes=0-0");
 });
 
+test("presigned transfers never follow a redirect, for GET or PUT", async () => {
+  const hosts = [];
+  const { c } = stub((m, p, init, u) => {
+    hosts.push(u.host);
+    if (m === "POST" && p === "/artifacts") return json(201, { id: "a1", put_url: "https://storage.example/put" });
+    if (p === "/artifacts/a1/get") return json(200, { url: "https://storage.example/blob" });
+    if (u.host === "storage.example") {
+      assert.equal(init.redirect, "manual");
+      return new Response(null, { status: 307, headers: { location: "http://evil.example/x?sig=1" } });
+    }
+    if (u.host === "evil.example") return new Response("stolen");
+  });
+  await assert.rejects(c.downloadArtifact("a1"), (e) => e.code === "redirect_refused" && e.message.includes("evil.example") && !e.message.includes("sig"));
+  await assert.rejects(c.uploadArtifact("p1", "n", new Uint8Array([1])), (e) => e.code === "redirect_refused");
+  assert.ok(!hosts.includes("evil.example"));
+});
+
 test("a slow transfer that keeps moving outlives the request timeout; a stalled one fails", async (t) => {
   let stall = false;
   const srv = createServer((req, res) => {

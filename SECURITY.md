@@ -71,10 +71,11 @@ jobs run, and it returns presigned URLs and relay tickets.
 - Anyone who can write artifacts in your project, whether a person or an API
   key with the artifacts scope, can therefore change what later GPU jobs
   unpack. Give artifact-write keys only to code you trust with your jobs.
-- The SDK checks that the artifacts exist and are not empty. The API gives each
-  artifact's size and digest only once it is complete, and the job host reads
-  the bytes. So the SDK cannot check, before the job starts, that the bytes
-  are the ones a setup job wrote.
+- Before reusing them, the SDK checks only that both artifacts exist and that
+  their files were written. The API does give each artifact's digest and size,
+  but the SDK has no value of its own to compare them with: the packages are
+  built in the job, not here. So it cannot tell a setup job's output from
+  other bytes stored under the same name.
 
 **Your downloads.** `downloadArtifact(id, { verify: true })` and
 `saveArtifact` check the bytes against the size and SHA-256 that the server

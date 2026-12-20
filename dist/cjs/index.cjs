@@ -4299,7 +4299,7 @@ ${text}
       await readBody(resp, this.#idleMs(), resp.abortTransfer).catch(() => {
       });
     } catch (e) {
-      throw { status: 0, why: e?.code === "storage" ? e.message : `PUT did not complete (${e?.code ?? "error"})` };
+      throw { status: 0, why: e?.code === "storage" || e?.code === "redirect_refused" ? e.message : `PUT did not complete (${e?.code ?? "error"})` };
     }
     if (!resp.ok) throw { status: resp.status, why: `PUT status ${resp.status}` };
     const etag = resp.headers.get("etag");
@@ -4410,8 +4410,14 @@ ${text}
     const timer = setTimeout(() => ctl.abort(new PogoroError(0, "timeout", `no answer from storage in ${Math.round(wait / 1e3)} s`)), wait);
     let resp;
     try {
-      resp = await this.fetch(url2, { ...init, headers, signal: ctl.signal });
+      resp = await this.fetch(url2, { ...init, headers, redirect: "manual", signal: ctl.signal });
+      if (isRedirect(resp)) {
+        resp.body?.cancel?.().catch?.(() => {
+        });
+        throw redirectRefused(resp, url2, "storage");
+      }
     } catch (e) {
+      if (e instanceof PogoroError && e.code === "redirect_refused") throw e;
       const r = ctl.signal.reason;
       if (r instanceof PogoroError) throw r;
       throw new PogoroError(0, "connection", `storage transfer failed (${e?.cause?.code ?? e?.name ?? "error"})`);
@@ -4693,17 +4699,18 @@ function parseRetryAfter(v) {
 function isRedirect(resp) {
   return resp.type === "opaqueredirect" || resp.status >= 300 && resp.status < 400;
 }
-function redirectRefused(resp, from) {
+function redirectRefused(resp, from, what = "the server") {
   let where = "another address";
   try {
     const loc = resp.headers?.get?.("location");
     if (loc) where = new URL(loc, from).host || where;
   } catch {
   }
+  const hint = what === "storage" ? "" : " (check the server URL)";
   return new PogoroError(
     resp.status || 0,
     "redirect_refused",
-    `the server answered with a redirect to ${where}; the SDK never follows redirects (check the server URL)`,
+    `${what === "storage" ? "storage" : "the server"} answered with a redirect to ${where}; the SDK never follows redirects${hint}`,
     { location_host: where }
   );
 }

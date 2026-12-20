@@ -1577,7 +1577,7 @@ export class Client {
       resp = await this.#transfer(p.url, { method: "PUT", headers, body: part }, { firstByteMs: this.#putMs(part.length) });
       await readBody(resp, this.#idleMs(), resp.abortTransfer).catch(() => {}); // the answer's body is not needed
     } catch (e) {
-      throw { status: 0, why: e?.code === "storage" ? e.message : `PUT did not complete (${e?.code ?? "error"})` };
+      throw { status: 0, why: e?.code === "storage" || e?.code === "redirect_refused" ? e.message : `PUT did not complete (${e?.code ?? "error"})` };
     }
     if (!resp.ok) throw { status: resp.status, why: `PUT status ${resp.status}` };
     const etag = resp.headers.get("etag");
@@ -1687,8 +1687,15 @@ export class Client {
     const timer = setTimeout(() => ctl.abort(new PogoroError(0, "timeout", `no answer from storage in ${Math.round(wait / 1000)} s`)), wait);
     let resp;
     try {
-      resp = await this.fetch(url, { ...init, headers, signal: ctl.signal });
+      // Never followed: a redirect would skip the https check above, and a 307 or 308
+      // would send a PUT's body on to wherever it points.
+      resp = await this.fetch(url, { ...init, headers, redirect: "manual", signal: ctl.signal });
+      if (isRedirect(resp)) {
+        resp.body?.cancel?.().catch?.(() => {});
+        throw redirectRefused(resp, url, "storage");
+      }
     } catch (e) {
+      if (e instanceof PogoroError && e.code === "redirect_refused") throw e;
       const r = ctl.signal.reason;
       if (r instanceof PogoroError) throw r;
       throw new PogoroError(0, "connection", `storage transfer failed (${e?.cause?.code ?? e?.name ?? "error"})`);
@@ -2016,14 +2023,15 @@ function isRedirect(resp) {
 }
 
 /** The error for a redirect the SDK will not follow, naming where it pointed (host only). */
-function redirectRefused(resp, from) {
+function redirectRefused(resp, from, what = "the server") {
   let where = "another address";
   try {
     const loc = resp.headers?.get?.("location");
     if (loc) where = new URL(loc, from).host || where;
   } catch { /* an unreadable Location */ }
+  const hint = what === "storage" ? "" : " (check the server URL)";
   return new PogoroError(resp.status || 0, "redirect_refused",
-    `the server answered with a redirect to ${where}; the SDK never follows redirects (check the server URL)`, { location_host: where });
+    `${what === "storage" ? "storage" : "the server"} answered with a redirect to ${where}; the SDK never follows redirects${hint}`, { location_host: where });
 }
 
 /**

@@ -7,6 +7,8 @@
 - API requests no longer follow redirects. A 3xx answer throws `PogoroError`
   with code `redirect_refused`, naming the target host. Following one could send
   a request body to another origin, or move from https to plain http.
+- Presigned storage transfers do not follow redirects either, so a redirect
+  cannot move a download or a PUT body to another host or to plain http.
 - Presigned storage URLs must be https. Plain http is allowed only to loopback,
   or with `allowInsecure`. The API key is never sent to them, even when the
   caller passes an `Authorization` header to `raw`.
