@@ -240,6 +240,18 @@ export interface JobSizeInfo {
 }
 export function inferAuto(command: string, opts?: { files?: { path: string; size: number }[]; texts?: Record<string, string>; packages?: string[]; installs?: boolean; dataBytes?: number; defaultRuntime?: string; bounds?: Partial<JobSizeInfo>; gpuClasses?: JobSizeInfo["gpu_classes"] }): AutoPlan;
 export function estimateAuto(info: JobSizeInfo, opts?: { cpu?: number; ramMb?: number; jobClass?: string; timeoutS?: number }): AutoEstimate | null;
+/** The plan's summary: one line for the pick and its price, then a line per reason or problem. */
+export function describeAuto(plan: AutoPlan, formatUsd: (micros: number) => string): string;
+/**
+ * Apply the Auto rules to a job and price the result (what `Client.plan` does). `prepare` is
+ * `Client.prepare`; `gpuMode` is what `gpuMode()` returns.
+ */
+export function autoPlan(
+  info: JobSizeInfo,
+  command: string | string[],
+  options: SubmitOptions & { dataBytes?: number; defaultRuntime?: string; gpuMode?: "gpu" | "cpu" | "auto" },
+  prepare: (command: string | string[], options: SubmitOptions) => { image: string; command: string[]; options: Record<string, unknown> },
+): AutoPlan;
 
 export interface InvokeOptions extends SubmitOptions {
   /** Seconds to wait (default 600); the job is cancelled after. */
@@ -373,6 +385,13 @@ export interface ClientOptions {
   /** Sleep for `seconds`, ending early when `signal` aborts; injectable for tests. */
   sleep?: (seconds: number, signal?: AbortSignal) => unknown | Promise<unknown>;
   fetch?: typeof globalThis.fetch;
+  /** Presigned storage transfers: seconds with no progress before one is given up (default 60). A transfer that keeps moving has no cap. */
+  transferTimeout?: number;
+  /**
+   * In a web page (window and document exist) the constructor throws unless this is true: an API key in a
+   * page can be read by anyone who opens it. Web workers and edge runtimes are not affected.
+   */
+  dangerouslyAllowBrowser?: boolean;
 }
 
 export const VERSION: string;
@@ -451,6 +470,19 @@ export class Client {
   constructor(baseUrl?: string, token?: string, opts?: ClientOptions);
   constructor(opts: ClientOptions);
   readonly baseUrl: string;
+  /** Per-request timeout in seconds. */
+  timeout: number;
+  maxRetries: number;
+  /** Seconds before the first retry; doubles each try, up to retryMax. */
+  retryBase: number;
+  /** The longest wait between tries, in seconds, a server's Retry-After included. */
+  retryMax: number;
+  sleep: (seconds: number, signal?: AbortSignal) => unknown | Promise<unknown>;
+  fetch: typeof globalThis.fetch;
+  /** Plain http allowed to hosts other than this machine (ClientOptions.allowInsecure). */
+  allowInsecure: boolean;
+  /** Seconds with no progress before a presigned storage transfer is given up. */
+  transferTimeout: number;
   /** GPU mode for every job this client runs (ClientOptions.gpuEnabled, else PGR_GPU_ENABLED). */
   gpuEnabled: boolean;
   /** ClientOptions.relayPublicKeys, else PGR_RELAY_TICKET_PUBLIC_KEYS ("" when unset). */
@@ -545,8 +577,17 @@ export declare const DEFAULT_KEY_SCOPES: readonly string[];
 export function newIdempotencyKey(): string;
 /** `key` if it is 1 to 128 of A-Z a-z 0-9 _ . : -, else RangeError. */
 export function checkIdempotencyKey(key: string): string;
-/** The key of the CPU job sent after a refused GPU submit: `key:cpu` (a SHA-256 of a long key, plus ":cpu"). */
+/**
+ * @deprecated Unused since 0.4.1: the CPU fallback after a refused GPU submit is sent under the GPU submit's own key.
+ * Returns what 0.4.0 used: `key:cpu` (a SHA-256 of a long key, plus ":cpu").
+ */
 export function fallbackIdempotencyKey(key: string): string;
+/** The key of a GPU job's setup job: `key:setup` (a SHA-256 of a long key, plus ":setup"). */
+export function setupIdempotencyKey(key: string): string;
+/** A Retry-After header in seconds; null when absent, negative, not finite or not a number of seconds. */
+export function parseRetryAfter(value: string | null | undefined): number | null;
+/** Whether an error may pass on its own (no answer, a timeout, 429, a 5xx); waits keep polling through these. */
+export function isTransient(error: unknown): boolean;
 export const IDEMPOTENCY_HEADER: "Idempotency-Key";
 export const REPLAYED_HEADER: "Idempotent-Replayed";
 /** Whether the command or a source text names PGR_PART_INDEX or PGR_PART_COUNT. */

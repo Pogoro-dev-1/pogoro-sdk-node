@@ -44,6 +44,12 @@ const NOISE_NAME = "Noise_KK_25519_AESGCM_SHA256";
 const TLS_TIMEOUT_MS = 10_000;
 const JOIN_TIMEOUT_MS = 90_000;
 const PROBE_TIMEOUT_MS = 3_000;
+// A joined relay stream with nothing moving either way for this long is given up (and
+// the next relay tried).
+export const IDLE_TIMEOUT_MS = 60_000;
+// The longest one job's relayed send may take, waiting for a host included; then
+// job.transfer settles with a relay_timeout error.
+export const SEND_TIMEOUT_MS = 6 * 3600 * 1000;
 const XFER_MAX_PATH_BYTES = 1024;
 const XFER_MAX_NAME_BYTES = 255;
 const MANIFEST_MAX_PATH_BYTES = 1000;
@@ -319,8 +325,8 @@ export function parseTicket(raw) {
 }
 
 // -- byte streams -----------------------------------------------------------------------
-/** Exact reads and flow-controlled writes over a socket. */
-class Pipe {
+/** Exact reads and flow-controlled writes over a socket (exported for tests; not part of the public API). */
+export class Pipe {
   constructor(sock) {
     this.sock = sock;
     this.chunks = [];
@@ -328,7 +334,10 @@ class Pipe {
     this.err = null;
     this.ended = false;
     this.wake = null;
+    this.active = Date.now();
+    this.watchdog = null;
     sock.on("data", (d) => {
+      this.active = Date.now();
       this.chunks.push(d);
       this.len += d.length;
       this.#notify();
@@ -341,6 +350,20 @@ class Pipe {
     sock.on("end", () => end());
     sock.on("close", () => end());
     sock.on("error", (e) => end(e));
+  }
+  /**
+   * From now on, close the stream when nothing arrives and nothing written is flushed
+   * for `idleMs`, so a stalled relay fails rather than hangs.
+   */
+  watch(idleMs = IDLE_TIMEOUT_MS) {
+    if (this.watchdog || !(idleMs > 0)) return;
+    this.active = Date.now();
+    this.watchdog = setInterval(() => {
+      if (this.ended || Date.now() - this.active < idleMs) return;
+      this.err ??= new RelayError("relay_timeout", `relay stream: nothing moved for ${Math.round(idleMs / 1000)} s`);
+      this.close();
+    }, Math.max(10, Math.min(idleMs / 4, 5000)));
+    this.watchdog.unref?.();
   }
   #notify() {
     const w = this.wake;
@@ -368,7 +391,7 @@ class Pipe {
   }
   async write(buf) {
     if (this.ended) throw this.err ?? new RelayError("relay_closed", "relay stream closed");
-    if (this.sock.write(buf)) return;
+    if (this.sock.write(buf, () => { this.active = Date.now(); })) return;
     await new Promise((ok, fail) => {
       const done = (e) => {
         this.sock.off("drain", drained);
@@ -382,6 +405,8 @@ class Pipe {
     });
   }
   close() {
+    if (this.watchdog) clearInterval(this.watchdog);
+    this.watchdog = null;
     this.sock.destroy();
   }
 }
@@ -946,8 +971,9 @@ const AWAITING = new Set(["queued", "assigned", "receiving"]);
  * `ticket` throws an error with `status: 409` when the job no longer takes inputs.
  */
 export class RelaySender {
-  constructor({ api, key, mode, manifest, source, ranked, guard, lookup, waitS = 20, joinTimeoutMs, onNote }) {
-    Object.assign(this, { api, key, mode, manifest, source, ranked, guard, lookup, waitS, joinTimeoutMs, onNote });
+  constructor({ api, key, mode, manifest, source, ranked, guard, lookup, waitS = 20, joinTimeoutMs, idleTimeoutMs = IDLE_TIMEOUT_MS,
+    sendTimeoutMs = SEND_TIMEOUT_MS, onNote }) {
+    Object.assign(this, { api, key, mode, manifest, source, ranked, guard, lookup, waitS, joinTimeoutMs, idleTimeoutMs, sendTimeoutMs, onNote });
   }
 
   note(text) {
@@ -962,8 +988,28 @@ export class RelaySender {
     } catch { /* metrics only */ }
   }
 
-  /** Resolves `{ path: "relay", relay, bytes }`, `{ path: "store" }` or `{ path: "done" }` (the job took no more). */
+  /**
+   * Resolves `{ path: "relay", relay, bytes }`, `{ path: "store" }` or `{ path: "done" }`
+   * (the job took no more). Throws relay_timeout after `sendTimeoutMs` in all.
+   */
   async send(jobId, signal) {
+    const ctl = new AbortController();
+    const timeout = new RelayError("relay_timeout", `the relayed send did not finish in ${Math.round(this.sendTimeoutMs / 1000)} s`);
+    const timer = setTimeout(() => ctl.abort(timeout), this.sendTimeoutMs);
+    const onAbort = () => ctl.abort(signal.reason);
+    if (signal) signal.aborted ? onAbort() : signal.addEventListener("abort", onAbort, { once: true });
+    try {
+      return await this.#send(jobId, ctl.signal);
+    } catch (e) {
+      if (ctl.signal.reason === timeout) throw timeout;
+      throw e;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  async #send(jobId, signal) {
     for (let round = 0; round < ROUNDS; round++) {
       for (const name of this.ranked) {
         for (let tries = 0; tries < 2; tries++) {
@@ -1029,6 +1075,7 @@ export class RelaySender {
     }
     const onAbort = () => pipe.close();
     signal?.addEventListener("abort", onAbort, { once: true });
+    pipe.watch(this.idleTimeoutMs);
     let bytes = 0;
     try {
       const conn = await handshake(pipe, { local: this.key, remote: peer, jobId, attempt: Number(resp.attempt) || t.attempt });

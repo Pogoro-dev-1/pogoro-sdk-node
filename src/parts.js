@@ -1,8 +1,8 @@
 // Helpers for code running inside a job that may run as parts.
 //
-// A job submitted with `run(cmd, { parts: N })` may run as up to N parts on
-// separate machines at once. Every part runs the same command with the same
-// inputs, and each one is told which part it is through two environment
+// Pogoro may run a CPU job whose program reads its part as several parts on separate
+// machines at once (it decides how many). Every part runs the same command with the
+// same inputs, and each one is told which part it is through two environment
 // variables, PGR_PART_INDEX (from 0) and PGR_PART_COUNT. When the job runs whole
 // on one machine they are not set, and the job is part 0 of 1.
 //

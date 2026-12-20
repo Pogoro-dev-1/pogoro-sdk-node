@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import {
   Client, IdempotencyKeyReused, KeyLimitExceeded, PogoroError, Result, fallbackIdempotencyKey, myShare, part, remote,
-  shareBounds, splitFields, markParts, readsParts,
+  shareBounds, splitFields, markParts, readsParts, setupIdempotencyKey, checkIdempotencyKey,
 } from "../src/node.js";
 
 const JOB = { id: "j1", status: "queued", image: "img", cpu: 1, ram_mb: 2048 };
@@ -109,22 +109,53 @@ test("a refused submit is not retried", async (t) => {
   assert.equal(f.submits().length, 1);
 });
 
-test("the CPU job after a refused GPU submit uses the key plus :cpu", async (t) => {
+test("the CPU job after a refused GPU submit uses the same key", async (t) => {
   const f = await fake(t, [err(422, "invalid", "no gpu hosts")]);
   const job = await f.client().run("python train.py", { gpuEnabled: true, idempotencyKey: "order-7" });
   const subs = f.submits();
-  assert.deepEqual(subs.map((s) => s.key), ["order-7", "order-7:cpu"]);
+  assert.deepEqual(subs.map((s) => s.key), ["order-7", "order-7"]);
   assert.ok("class" in subs[0].body);
   assert.ok(!("class" in subs[1].body));
   assert.ok(job.fallback);
 });
 
-test("the fallback key stays within limits", () => {
+test("a GPU submit whose key ran on CPUs before replays the CPU job", async (t) => {
+  const f = await fake(t, [err(422, "idempotency_key_reused", "the key was used for another job"), [201, JOB, { "Idempotent-Replayed": "true" }]]);
+  const job = await f.client().run("python train.py", { gpuEnabled: true, idempotencyKey: "order-7" });
+  const subs = f.submits();
+  assert.deepEqual(subs.map((s) => s.key), ["order-7", "order-7"]);
+  assert.ok("class" in subs[0].body && !("class" in subs[1].body));
+  assert.equal(job.replayed, true);
+  assert.match(job.fallback, /earlier submit/);
+});
+
+test("a key reused by both bodies throws the GPU submit's error", async (t) => {
+  const f = await fake(t, [err(422, "idempotency_key_reused", "first"), err(422, "idempotency_key_reused", "second")]);
+  await assert.rejects(f.client().run("python train.py", { gpuEnabled: true, idempotencyKey: "order-7" }),
+    (e) => e instanceof IdempotencyKeyReused && e.message.includes("first"));
+  assert.equal(f.submits().length, 2);
+});
+
+test("a refused CPU fallback throws its own error", async (t) => {
+  const f = await fake(t, [err(422, "invalid", "no gpu hosts"), err(400, "invalid", "bad cpu body")]);
+  await assert.rejects(f.client().run("python train.py", { gpuEnabled: true, idempotencyKey: "order-7" }), /bad cpu body/);
+});
+
+test("the old fallback key helper still answers as in 0.4.0", () => {
   assert.equal(fallbackIdempotencyKey("a"), "a:cpu");
   const long = fallbackIdempotencyKey("k".repeat(128));
   assert.ok(long.length <= 128);
   assert.equal(long, fallbackIdempotencyKey("k".repeat(128)));
   assert.match(long, /^[0-9a-f]{64}:cpu$/);
+});
+
+test("the setup key stays within limits", () => {
+  assert.equal(setupIdempotencyKey("a"), "a:setup");
+  assert.equal(setupIdempotencyKey("k".repeat(122)), "k".repeat(122) + ":setup");
+  const long = setupIdempotencyKey("k".repeat(123));
+  assert.ok(long.length <= 128);
+  assert.match(long, /^[0-9a-f]{64}:setup$/);
+  assert.equal(checkIdempotencyKey(long), long);
 });
 
 test("submit sends a prepared body", async (t) => {

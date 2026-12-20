@@ -61,3 +61,18 @@ const how: "relay" | "store" | "done" | "none" | undefined = sent?.path;
 await c.run("true", { uploads: [{ path: "/work/x" }] });
 // @ts-expect-error transport is store, relay or auto
 await c.run("true", { transport: "quic" });
+
+// 0.4.1: client fields, options and helpers.
+import { autoPlan, describeAuto, isTransient, parseRetryAfter, setupIdempotencyKey } from "pogoro";
+const c2 = new Client({ token: "t", transferTimeout: 120, dangerouslyAllowBrowser: false });
+const secs: number = c2.timeout + c2.maxRetries + c2.retryBase + c2.retryMax + c2.transferTimeout;
+const insecure: boolean = c2.allowInsecure;
+const f2: typeof globalThis.fetch = c2.fetch;
+const sk: string = setupIdempotencyKey("k");
+const ra: number | null = parseRetryAfter("3");
+const tr: boolean = isTransient(new Error("x"));
+const info = await c2.jobSize();
+const plan2 = autoPlan(info, "python a.py", { gpuMode: "auto" }, (cmd, o) => c2.prepare(cmd, o));
+const line: string = describeAuto(plan2, (m) => `$${m / 1e6}`);
+// @ts-expect-error gpuMode is gpu, cpu or auto
+autoPlan(info, "x", { gpuMode: "tpu" }, (cmd, o) => c2.prepare(cmd, o));

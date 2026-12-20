@@ -146,6 +146,9 @@ test("setup job and GPU job", () => {
 test("the prefix unpacks packages in a real shell", (t) => {
   const has = (cmd) => spawnSync("sh", ["-c", `command -v ${cmd}`]).status === 0;
   if (!has("python3") || !has("tar") || !has("gzip")) return t.skip("needs python3, tar and gzip");
+  // The job's image has GNU tar; bsdtar (macOS) takes an empty archive without an error,
+  // so the check for missing parts below cannot fail there.
+  if (!/GNU tar/.test(spawnSync("tar", ["--version"], { encoding: "utf8" }).stdout ?? "")) return t.skip("needs GNU tar (bsdtar takes an empty archive)");
   const tmp = mkdtempSync(join(tmpdir(), "pgr-pkgs-"));
   t.after(() => rmSync(tmp, { recursive: true, force: true }));
   // What the setup job packs: a prefix with a module and a CUDA library directory.
@@ -292,6 +295,7 @@ test("a GPU job with packages gets a setup job, then reuses it", async (t) => {
   // Listed but never written (its job failed): set up again.
   f.posts = [];
   f.artifacts[setup.outputs[0].artifact] = 404;
+  f.status.j1 = "failed";
   await f.c.run("python v.py", { ...opts, sources: { "v.py": "import cupy\n" } });
   assert.equal(f.posts.length, 2);
 });
@@ -312,10 +316,11 @@ test("gpuEnabled with packages tries the GPU", async (t) => {
   let [setup, gpu] = f.posts;
   assert.deepEqual([gpu.class, job.fallback, job.setupJob], ["gpu.s", undefined, "j1"]);
   assert.equal(setup.image, PYTORCH);
-  // Refused: the setup job is cancelled and the job runs on CPUs, installing its packages itself.
+  // Refused: the setup job is cancelled and the job runs on CPUs, installing its packages
+  // itself. (A new client: this one would share the setup job the first run waits for.)
   f.posts = [];
   f.refuse = REFUSE_GPU;
-  job = await f.c.run("python a.py", { gpuEnabled: true, packages: ["cupy"] });
+  job = await new Client(f.url, "k", { sleep: async () => {}, maxRetries: 0 }).run("python a.py", { gpuEnabled: true, packages: ["cupy"] });
   let cpu;
   [setup, gpu, cpu] = f.posts;
   assert.deepEqual(f.cancelled, ["j1"]);
