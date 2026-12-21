@@ -560,19 +560,26 @@ pass it by one read's worth before it is cancelled; it throws `BudgetExceeded`.
   times out (`WaitTimeout`), when its `signal` aborts, or when it passes
   `maxCostUsd`. `cancelOnExit: false` on `follow` leaves the job running in the
   first two cases. Cancelling a job that already finished is not an error.
-- A failed status read never cancels a job. A dropped connection, a timeout, a
-  429 or a 5xx is retried at the next poll, with backoff, until the wait's
-  `timeout`. Any other failed read (401, 403, 404) is thrown, and the job is
-  left as it is. In `runMany`, one item's outage stops nothing.
+- A failed status read never cancels a job. A dropped connection, a timeout, an
+  answer that cannot be read, a 429 or a 5xx is retried at the next poll, with
+  backoff, until the wait's `timeout`. Any other failed read (401, 403, 404) is
+  thrown, and the job is left as it is. Aborting `signal` ends a wait at once,
+  even mid-read.
+- In `runMany`, one item's outage stops nothing. An error that stops the batch
+  (without `keepGoing`) stops new submits and is thrown at once; the jobs
+  already running are left to run. Only `signal` and the total `maxCostUsd`
+  cancel running jobs.
 - A failed job is returned, not thrown: check `r.ok` or call
   `r.raiseForStatus()`. `r.output` keeps the last 1 MiB (`maxOutputBytes`),
   and no more is held in memory while the logs arrive; `r.truncated` says when
   it was cut.
 - API requests never follow redirects: a 3xx throws `PogoroError` with code
   `redirect_refused`, naming where it pointed.
-- Presigned storage transfers (artifacts, uploads) have no time cap while they
-  move, and are given up after `transferTimeout` seconds (default 60) with no
-  progress. Their URLs must be https, and they never receive your key.
+- Presigned downloads have no time cap while bytes keep arriving, and are given
+  up after `transferTimeout` seconds (default 60, at most about 24 days) with
+  none. An upload's progress cannot be seen, so a PUT gets a fixed limit: at
+  least 600 s, plus one second per 64 KiB of its body. Storage URLs must be
+  https, are never followed through a redirect, and never receive your key.
 - A failed log read never fails or cancels the job.
 - Reads are retried on 429, 502, 503 and 504 and on connection errors, with
   backoff that honors `Retry-After` up to `retryMax` (default 10 s). Submits are retried the same way (and on
