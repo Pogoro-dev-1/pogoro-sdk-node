@@ -394,8 +394,9 @@ your project that later GPU jobs with the same packages reuse.
   runs.
 - The setup job is cancelled only when this client started it and no
   submitted job waits for it.
-- If you retry with your own `idempotencyKey` after the setup job has
-  finished, the retry gets `IdempotencyKeyReused`; the first job still stands.
+- A retry with your own `idempotencyKey` replays the first job, also after its
+  setup job finished. If that setup job failed or was cancelled, the retry
+  gets `IdempotencyKeyReused`, and the first job (which waited for it) stands.
 - Reuse goes by artifact name: anyone who can write artifacts in your project
   can change what later GPU jobs unpack. See
   [SECURITY.md](https://github.com/Pogoro-dev-1/pogoro-sdk-node/blob/main/SECURITY.md).
@@ -415,7 +416,8 @@ const results = await c.runMany(Array.from({ length: 20 }, (_, i) => `python sco
 - `maxCostUsd`: the most all of them may cost together. Past it nothing more
   starts, the running jobs are cancelled and it throws `BudgetExceeded`.
 - `keepGoing: true`: an error takes that item's place in the results instead
-  of stopping the rest.
+  of stopping the rest. Without it, an error starts no more jobs and is thrown
+  once the running ones have ended (they are not cancelled).
 - `onDone(index, result)`: called as each job ends.
 - `onProgress({ total, done, failed, running, costUsd })`: called each time a
   job starts or ends. `done` counts the items that ended, failed ones included;
@@ -440,8 +442,9 @@ for await (const r of c.runEach(commands, { parallel: 8 })) {
 ```
 
 Leaving the loop early (`break`, `return` or a throw) cancels the jobs still
-running and starts no more. An error ends the loop after the results before it;
-with `keepGoing: true` it is given in its item's place instead, with `index`.
+running and starts no more. An error starts no more jobs and ends the loop once
+the running jobs have ended and given their results; with `keepGoing: true` it
+is given in its item's place instead, with `index`.
 
 ## Split jobs
 
@@ -566,9 +569,10 @@ pass it by one read's worth before it is cancelled; it throws `BudgetExceeded`.
   thrown, and the job is left as it is. Aborting `signal` ends a wait at once,
   even mid-read.
 - In `runMany`, one item's outage stops nothing. An error that stops the batch
-  (without `keepGoing`) stops new submits and is thrown at once; the jobs
-  already running are left to run. Only `signal` and the total `maxCostUsd`
-  cancel running jobs.
+  (without `keepGoing`) stops new submits, and is thrown once the jobs already
+  running have ended. Those jobs are not cancelled: each runs to its end under
+  its own `timeout` and `maxCostUsd`, and the total `maxCostUsd` still applies.
+  Only `signal` and the total `maxCostUsd` cancel running jobs early.
 - A failed job is returned, not thrown: check `r.ok` or call
   `r.raiseForStatus()`. `r.output` keeps the last 1 MiB (`maxOutputBytes`),
   and no more is held in memory while the logs arrive; `r.truncated` says when

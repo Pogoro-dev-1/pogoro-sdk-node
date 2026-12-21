@@ -10,8 +10,9 @@
   find that job and can start a second CPU job. Let such retries finish on
   0.4.0, or check for the earlier job (`c.list()`) before resubmitting.
 - **runMany stops differently.** An error that stops a batch no longer cancels
-  the jobs that are running; they are left to run. `signal` and the total
-  `maxCostUsd` still cancel them.
+  the jobs that are running. runMany follows them to their end (under their own
+  `timeout` and budgets) and then throws, so it can return later than in 0.4.0.
+  `signal` and the total `maxCostUsd` still cancel them.
 - **`transferTimeout`**, a new option, throws `RangeError` for 0, a negative
   number or `Infinity`.
 
@@ -47,8 +48,8 @@
   cancels the job (as `cancelOnExit` says), and `maxCostUsd` behaves as before.
   Any other failed read (401, 403, 404) is thrown and the job is left as it is.
   One item's outage no longer stops a `runMany` batch. An error that stops a
-  batch stops new submits and is thrown at once, without cancelling the jobs
-  that are running. Aborting `signal` ends a wait at once, even during a read
+  batch stops new submits and is thrown once the running jobs have ended. They
+  are not cancelled; each runs under its own `timeout` and budgets. Aborting `signal` ends a wait at once, even during a read
   and its retries, and a status read is not retried past the wait's deadline.
 - An abort while a `runMany` item or a wait was sleeping no longer causes an
   unhandled promise rejection, which crashed Node.
@@ -79,9 +80,14 @@
     `<key>:setup:2` (then `:3`, ...), so a retry never waits for a dead setup job.
     A replay that answers this call's own retry (the first answer was lost)
     counts as this call's.
-  - Remaining edge: if you retry a submit with your own `idempotencyKey` after
-    its setup job has finished, the retry has no setup job to wait for. It sends
-    another body and gets `IdempotencyKeyReused`; the first job still stands.
+  - A retry with your own `idempotencyKey` after the setup job finished finds the
+    packages installed, so its body has no setup job and the key answers
+    `IdempotencyKeyReused`. The SDK then replays the setup job's key to get its
+    id and sends the body that waits for it, which replays the first job. A setup
+    key that replays nothing started a new setup job: it is cancelled, and the
+    error thrown.
+  - Remaining edge: if the first job's setup job failed or was cancelled, a retry
+    with the same key gets `IdempotencyKeyReused`; the first job stands.
 - The CPU fallback after a refused GPU submit is sent under the same
   idempotency key. A refused submit stores nothing, so the key is still free.
   If the key already ran on CPUs, the CPU body replays that job. If that is
