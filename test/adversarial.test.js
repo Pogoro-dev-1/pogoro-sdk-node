@@ -168,25 +168,48 @@ test("S3: a garbled or empty status answer is waited through", async () => {
   assert.ok(isTransient(new PogoroError(0, "decode", "x")));
 });
 
-test("S4: a batch stopped by one item's error cancels none of the running jobs", async () => {
+/** A fake where j1's status read fails with `code`; the other jobs run `runFor` polls, then succeed. */
+function batchServer(code, { runFor = 3, cost = 0 } = {}) {
+  const st = { n: 0, cancels: [], polls: {} };
+  const fetch = async (url, init = {}) => {
+    const p = new URL(url).pathname.replace(/^\/v1/, "");
+    if ((init.method ?? "GET") === "POST" && p === "/jobs") return json(201, { id: `j${++st.n}`, status: "queued" });
+    if (p.endsWith("/cancel")) { st.cancels.push(p.split("/")[2]); return json(202, {}); }
+    if (p.endsWith("/logs")) return json(200, { chunks: [], next_seq: 0 });
+    const id = p.split("/")[2];
+    st.polls[id] = (st.polls[id] ?? 0) + 1;
+    if (id === "j1") return apiErr(code, "x", "gone");
+    const done = st.polls[id] > runFor;
+    return json(200, { id, status: done ? "succeeded" : "running", exit_code: done ? 0 : null, running_cost_micros: cost * st.polls[id] });
+  };
+  st.client = (o = {}) => new Client({ ...OPTS, fetch, sleep: () => new Promise((ok) => setTimeout(ok, 5)), ...o });
+  return st;
+}
+
+test("S4: a batch stopped by one item's error follows the running jobs to their end, cancelling none", async () => {
   for (const code of [404, 403, 400]) {
-    let n = 0;
-    const cancels = [];
-    const fetch = async (url, init = {}) => {
-      const p = new URL(url).pathname.replace(/^\/v1/, "");
-      if ((init.method ?? "GET") === "POST" && p === "/jobs") return json(201, { id: `j${++n}`, status: "queued" });
-      if (p.endsWith("/cancel")) { cancels.push(p.split("/")[2]); return json(202, {}); }
-      if (p.endsWith("/logs")) return json(200, { chunks: [], next_seq: 0 });
-      const id = p.split("/")[2];
-      if (id === "j1") return apiErr(code, "x", "gone");
-      return json(200, { id, status: "running" });
-    };
-    const c = new Client({ ...OPTS, fetch, sleep: () => new Promise((ok) => setTimeout(ok, 5)) });
-    await assert.rejects(c.runMany(["echo a", "echo b", "echo c", "echo d"], { parallel: 3 }), (e) => e.status === code);
-    assert.deepEqual(cancels, [], String(code));
-    assert.equal(n, 3, "no new submits after the stop");
+    const f = batchServer(code);
+    const done = [];
+    await assert.rejects(f.client().runMany(["echo a", "echo b", "echo c", "echo d"], { parallel: 3, onDone: (i, r) => done.push([i, r.ok]) }),
+      (e) => e.status === code);
+    assert.deepEqual(f.cancels, [], String(code));
+    assert.equal(f.n, 3, "no new submits after the stop");
+    assert.deepEqual(done.sort(), [[1, true], [2, true]], "the running jobs ended and reported");
   }
-  // The caller's signal still cancels them.
+});
+
+test("S4: after a stop, a running job's own timeout and the total budget still cancel", async () => {
+  // Its own timeout: the job never ends, so its wait times out and cancels it.
+  let f = batchServer(400, { runFor: Infinity });
+  await assert.rejects(f.client().runMany(["echo a", "echo b"], { parallel: 2, timeout: 0.05 }), (e) => e.status === 400);
+  assert.deepEqual(f.cancels, ["j2"]);
+  // The total budget: the third job's cost passes it after the stop, so the rest are cancelled.
+  f = batchServer(400, { runFor: 2, cost: 1_000_000 });
+  await assert.rejects(f.client().runMany(["echo a", "echo b", "echo c"], { parallel: 3, maxCostUsd: 2.5 }), (e) => e.status === 400 || e.name === "BudgetExceeded");
+  assert.ok(f.cancels.length >= 1, `cancelled: ${f.cancels}`);
+});
+
+test("S4: the caller's signal still cancels running jobs", async () => {
   let n = 0;
   const cancels = [];
   const ctl = new AbortController();
@@ -201,6 +224,69 @@ test("S4: a batch stopped by one item's error cancels none of the running jobs",
   const c = new Client({ ...OPTS, fetch, sleep: () => new Promise((ok) => setTimeout(ok, 5)) });
   await assert.rejects(c.runMany(["echo a", "echo b"], { parallel: 2, signal: ctl.signal }), /stop/);
   assert.deepEqual(cancels.sort(), ["j1", "j2"]);
+});
+
+test("B1: a replay is checked even when it answers this call's own retry", async () => {
+  // An earlier call left order-2:setup cancelled; this call's first setup submit is lost
+  // on the way out (never stored), and the retry replays the cancelled job.
+  const f = server();
+  f.st.jobs.set("old", { id: "old", status: "cancelled", setup: true });
+  let dropped = false;
+  const fetch = async (url, init = {}) => {
+    const b = init.body ? JSON.parse(init.body) : null;
+    if (!dropped && b?.outputs) {
+      dropped = true;
+      // Store it as the earlier call did, then lose this request.
+      f.st.keys.set(init.headers["Idempotency-Key"], { body: init.body, id: "old" });
+      throw new TypeError("fetch failed");
+    }
+    return f.fetch(url, init);
+  };
+  const job = await new Client({ ...OPTS, fetch, sleep: async () => {} }).run("python t.py", { ...GPU, idempotencyKey: "order-2" });
+  assert.notEqual(job.setupJob, "old");
+  assert.equal(f.st.jobs.get(job.setupJob).status, "queued");
+});
+
+test("B1: a replayed setup job whose status cannot be read is not guessed alive", async () => {
+  const f = server();
+  f.st.jobs.set("old", { id: "old", status: "queued", setup: true });
+  const fetch = async (url, init = {}) => {
+    const p = new URL(url).pathname;
+    if (p === "/v1/jobs/old") return apiErr(503, "unavailable");
+    const b = init.body ? JSON.parse(init.body) : null;
+    if (b?.outputs && !f.st.keys.has(init.headers["Idempotency-Key"])) f.st.keys.set(init.headers["Idempotency-Key"], { body: init.body, id: "old" });
+    return f.fetch(url, init);
+  };
+  await assert.rejects(new Client({ ...OPTS, fetch, sleep: async () => {}, maxRetries: 0 }).run("python t.py", { ...GPU, idempotencyKey: "order-3" }),
+    (e) => e.status === 503);
+  assert.equal(f.st.posts.filter((p) => !p.setup).length, 0, "no GPU job waits on an unknown setup job");
+});
+
+test("no listener build-up on long-lived signals", async () => {
+  const warnings = [];
+  const onWarn = (w) => warnings.push(w);
+  process.on("warning", onWarn);
+  try {
+    let n = 0;
+    const fetch = async (url, init = {}) => {
+      const p = new URL(url).pathname.replace(/^\/v1/, "");
+      if ((init.method ?? "GET") === "POST" && p === "/jobs") return json(201, { id: `j${++n}`, status: "queued" });
+      if (p.endsWith("/logs")) return json(200, { chunks: [], next_seq: 0 });
+      return json(200, { id: p.split("/")[2], status: "succeeded", exit_code: 0 });
+    };
+    const c = new Client({ ...OPTS, fetch, sleep: async () => {} });
+    const shutdown = new AbortController();
+    await c.runMany(Array.from({ length: 25 }, (_, i) => `echo ${i}`), { parallel: 5, signal: shutdown.signal });
+    for (let i = 0; i < 30; i++) await c.wait("j1", { signal: shutdown.signal });
+    // Many waits at once on one signal hold one listener each while they run, and none after.
+    await Promise.all(Array.from({ length: 8 }, () => c.wait("j1", { signal: shutdown.signal })));
+    const { getEventListeners } = await import("node:events");
+    assert.equal(getEventListeners(shutdown.signal, "abort").length, 0);
+    await new Promise((ok) => setTimeout(ok, 20));
+  } finally {
+    process.off("warning", onWarn);
+  }
+  assert.deepEqual(warnings.filter((w) => w.name === "MaxListenersExceededWarning").map(String), []);
 });
 
 test("S5: the output tail is exactly the last bytes, chunk sizes aside", async () => {
@@ -277,4 +363,69 @@ test("nits: 304 is not a redirect; a redirect's body is let go", async () => {
   const d = new Client({ ...OPTS, fetch: async () => new Response(body, { status: 302, headers: { location: "https://x.example/" } }) });
   await assert.rejects(d.get("j1"), /redirect_refused/);
   assert.ok(cancelled);
+});
+
+test("a redelivered submit after its setup job finished replays the job, not IdempotencyKeyReused", async () => {
+  const f = server();
+  const first = await f.mk().run("python t.py", { ...GPU, idempotencyKey: "order-5" });
+  assert.equal(first.setupJob, "j1");
+  // The setup job finished and wrote the packages: a new process finds them ready.
+  f.st.jobs.get("j1").status = "succeeded";
+  const fetch = async (url, init = {}) => {
+    const u = new URL(url);
+    if (u.pathname === "/v1/artifacts") {
+      const names = f.st.posts.find((p) => p.setup).body.outputs.map((o) => o.artifact);
+      return json(200, { artifacts: names.map((n, i) => ({ id: `a${i}`, name: n, version: "v1", project_id: "p1" })) });
+    }
+    if (/^\/v1\/artifacts\/a\d\/get$/.test(u.pathname)) return json(200, { url: "https://storage.example/" + u.pathname.split("/")[3] });
+    if (u.host === "storage.example") return new Response("x", { status: 206 });
+    return f.fetch(url, init);
+  };
+  const again = await new Client({ ...OPTS, fetch, sleep: async () => {}, maxRetries: 0 }).run("python t.py", { ...GPU, idempotencyKey: "order-5" });
+  assert.equal(again.id, first.id);
+  assert.equal(again.replayed, true);
+  assert.equal(f.st.n, 2, "no new job");
+  assert.deepEqual(f.st.cancels, []);
+  // A reused key that never had a setup job still throws, and the setup job it tried is cancelled.
+  const g = server();
+  await g.mk().run("echo other", { idempotencyKey: "order-6" });
+  const gfetch = async (url, init = {}) => {
+    const u = new URL(url);
+    if (u.pathname === "/v1/artifacts") return fetch(url, init);
+    if (/^\/v1\/artifacts\/a\d\/get$/.test(u.pathname) || u.host === "storage.example") return fetch(url, init);
+    return g.fetch(url, init);
+  };
+  await assert.rejects(new Client({ ...OPTS, fetch: gfetch, sleep: async () => {}, maxRetries: 0 }).run("python t.py", { ...GPU, idempotencyKey: "order-6" }),
+    (e) => e.code === "idempotency_key_reused");
+  assert.deepEqual(g.st.cancels, ["j2"]);
+});
+
+test("an answer cut short of its Content-Length is an error, never short data", async (t) => {
+  const { createServer } = await import("node:http");
+  const srv = createServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/json", "content-length": "1000" });
+    res.write(req.url.includes("blob") ? "x".repeat(100) : '{"id":"j1","status":"running"}');
+    setTimeout(() => res.destroy(), 10);
+  });
+  await new Promise((ok) => srv.listen(0, "127.0.0.1", ok));
+  t.after(() => { srv.closeAllConnections?.(); srv.close(); });
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  const c = new Client(base, "t", { env: {}, home: "/nonexistent", maxRetries: 0 });
+  await assert.rejects(c.get("j1"), (e) => e.code === "connection");
+  await assert.rejects(c.raw(`${base}/blob`, { method: "GET" }), (e) => e.code === "connection");
+  // A body that ends cleanly but short (another runtime's fetch) is caught by the length check.
+  const short = new Client({ ...OPTS, maxRetries: 0, fetch: async () => new Response("abc", { headers: { "content-length": "10" } }) });
+  await assert.rejects(short.raw("https://s.example/x", { method: "GET" }), (e) => e.code === "connection" && /3 of its 10/.test(e.message));
+  await assert.rejects(short.request("GET", "/whoami"), (e) => e.code === "connection");
+  const dir = mkdtempSync(join(tmpdir(), "pgr-short-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const save = new Client({ ...OPTS, fetch: async (url) => {
+    const u = new URL(url);
+    if (u.pathname === "/v1/artifacts/a1") return json(200, { id: "a1", size_bytes: 10 });
+    if (u.pathname === "/v1/artifacts/a1/get") return json(200, { url: "https://storage.example/b" });
+    return new Response("abc", { headers: { "content-length": "10" } });
+  } });
+  await assert.rejects(save.saveArtifact("a1", join(dir, "f"), { verify: false }), (e) => e.code === "connection");
+  await assert.rejects(save.downloadArtifact("a1"), (e) => e.code === "connection");
+  assert.deepEqual(readdirSync(dir), []);
 });

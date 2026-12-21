@@ -275,7 +275,7 @@ export interface RunManyOptions extends Omit<InvokeOptions, "maxCostUsd" | "time
   timeout?: number;
   /** Total for all the jobs, in US dollars: past it nothing more starts, the running jobs are cancelled and BudgetExceeded is thrown. */
   maxCostUsd?: number;
-  /** Put an error in its item's place instead of stopping the rest. */
+  /** Put an error in its item's place instead of stopping the rest. Without it an error starts no more jobs and is thrown once the running ones end (they are not cancelled). */
   keepGoing?: boolean;
   /** Called as each job ends. */
   onDone?: (index: number, result: Result) => void;
@@ -515,7 +515,8 @@ export class Client {
   invokeFile(file: string, opts?: RunFileOptions & Omit<InvokeOptions, keyof SubmitOptions>): Promise<Result>;
   follow(jobId: string, opts?: Omit<InvokeOptions, keyof SubmitOptions> & { cancelOnExit?: boolean }): Promise<Result>;
   cancelQuietly(jobId: string): Promise<void>;
-  get(jobId: string): Promise<Job>;
+  /** `signal` ends the read, and its retries, when it aborts. */
+  get(jobId: string, opts?: { signal?: AbortSignal }): Promise<Job>;
   cancel(jobId: string): Promise<void>;
   list(opts?: { limit?: number }): Promise<Job[]>;
   wait(jobId: string, opts?: { timeout?: number; poll?: number; backoff?: number; maxPoll?: number; maxCostMicros?: number;

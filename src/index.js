@@ -350,6 +350,31 @@ function unlessAborted(promise, signal) {
   });
 }
 
+/**
+ * `{ signal, dispose }`: a signal that aborts when any of `signals` does, or after `ms`
+ * (when given). `dispose()` removes its listeners and timer, so linking many short-lived
+ * signals to one long-lived signal leaves nothing behind on it.
+ */
+function linkSignals(signals, ms) {
+  const list = signals.filter(Boolean);
+  const ctl = new AbortController();
+  const offs = [];
+  let timer;
+  for (const s of list) {
+    if (s.aborted) {
+      ctl.abort(s.reason);
+      break;
+    }
+    const on = () => ctl.abort(s.reason);
+    s.addEventListener("abort", on, { once: true });
+    offs.push(() => s.removeEventListener("abort", on));
+  }
+  if (ms !== undefined && !ctl.signal.aborted) {
+    timer = setTimeout(() => ctl.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError")), Math.min(ms, 2 ** 31 - 1));
+  }
+  return { signal: ctl.signal, dispose: () => { clearTimeout(timer); for (const off of offs) off(); } };
+}
+
 /** A signal that aborts when any of `signals` does (AbortSignal.any is not in Node 18). */
 function anySignal(signals) {
   const list = signals.filter(Boolean);
@@ -452,13 +477,20 @@ export class Client {
       try {
         // An API answer is never a redirect: following one would send the body (and,
         // on some runtimes, the key) to another origin, or downgrade to plain http.
-        const limit = AbortSignal.timeout((timeout ?? this.timeout) * 1000);
-        const resp = await this.fetch(url, { method, headers, body: data, redirect: "manual", signal: signal ? anySignal([signal, limit]) : limit });
-        if (isRedirect(resp)) {
-          resp.body?.cancel?.()?.catch?.(() => {});
-          throw redirectRefused(resp, url);
+        const link = linkSignals([signal], (timeout ?? this.timeout) * 1000);
+        let resp, raw;
+        try {
+          resp = await this.fetch(url, { method, headers, body: data, redirect: "manual", signal: link.signal });
+          if (isRedirect(resp)) {
+            resp.body?.cancel?.()?.catch?.(() => {});
+            throw redirectRefused(resp, url);
+          }
+          const buf = new Uint8Array(await resp.arrayBuffer());
+          checkLength(resp, buf.length);
+          raw = new TextDecoder().decode(buf);
+        } finally {
+          link.dispose();
         }
-        const raw = await resp.text();
         if (resp.ok) return { data: raw ? JSON.parse(raw) : null, headers: resp.headers, retried: attempt > 0 };
         err = errorFrom(resp.status, raw);
         retryable = statuses.has(resp.status) && (safe || resp.status === 429) && !NO_RETRY_CODES.has(err.code);
@@ -467,8 +499,9 @@ export class Client {
         if (signal?.aborted) throw signal.reason;
         if (e instanceof PogoroError && e.code === "redirect_refused") throw e;
         if (e instanceof SyntaxError) throw new PogoroError(0, "decode", e.message);
-        if (!safe) throw new PogoroError(0, "connection", String(e?.message ?? e));
-        err = new PogoroError(0, "connection", String(e?.message ?? e));
+        const conn = e instanceof PogoroError && e.code === "connection" ? e : new PogoroError(0, "connection", String(e?.message ?? e));
+        if (!safe) throw conn;
+        err = conn;
         retryable = true;
       }
       if (!retryable || attempt >= this.maxRetries) throw err;
@@ -562,6 +595,7 @@ export class Client {
     const key = idempotencyKey != null ? checkIdempotencyKey(idempotencyKey) : newIdempotencyKey();
     const ctx = held ?? { setup: null };
     ctx.key = key;
+    ctx.ownKey = idempotencyKey != null;
     const staged = await this.#stageInputs({ uploads, transport, inputsMode, onTransferNote, inputs: plain.inputs, projectId: plain.project_id });
     if (staged) Object.assign(plain, staged.fields);
     try {
@@ -604,12 +638,12 @@ export class Client {
       }
       const ready = await this.#withPackages(body, plan.submit.packages, libs, plain.image, ctx);
       if (mode === "auto") {
-        return this.#submitOrFallBack(ready, async () => {
+        return this.#submitOrFallBack(ready, ctx, async () => {
           refuseCpu(libs);
           return planFor("cpu").submit.body;
         }, key);
       }
-      return this.#submit(...ready, { key });
+      return this.#submitReady(ready, key, ctx);
     }
     if (dataBytes || onEstimate != null) throw new RangeError("dataBytes and onEstimate go with resources: \"auto\"");
 
@@ -638,10 +672,10 @@ export class Client {
     };
     if (mode === "auto") {
       const info = await this.jobSize();
-      if (gpuPossible(info, plain)) return this.#submitOrFallBack(await ready("gpu"), () => bodyFor("cpu", info), key);
+      if (gpuPossible(info, plain)) return this.#submitOrFallBack(await ready("gpu"), ctx, () => bodyFor("cpu", info), key);
       return this.#submit(await bodyFor("cpu", info), "", { key, fallback: "no GPU fits this job" + whyNoGpu(info) });
     }
-    return this.#submit(...(await ready(mode)), { key });
+    return this.#submitReady(await ready(mode), key, ctx);
   }
 
   /**
@@ -869,10 +903,10 @@ export class Client {
    * which replays that job. If that is refused as reused as well, the GPU submit's own
    * error is thrown. Never runs a job twice. The setup job is given back by #runWith.
    */
-  async #submitOrFallBack(gpu, cpuBody, key = "") {
+  async #submitOrFallBack(gpu, ctx, cpuBody, key = "") {
     key ||= newIdempotencyKey();
     try {
-      return await this.#submit(gpu[0], gpu[1], { key });
+      return await this.#submitReady(gpu, key, ctx);
     } catch (e) {
       const reused = isKeyReused(e);
       if (!(e instanceof PogoroError) || !(reused || gpuRefused(e))) throw e;
@@ -891,6 +925,37 @@ export class Client {
         if (isKeyReused(r)) throw e;
         throw r;
       }
+    }
+  }
+
+  /**
+   * Submit `[body, setup job id]` from #withPackages. When the packages were found
+   * installed (no setup job) but your own key already names a job with another body,
+   * that job is likely this one from before the packages were installed, when it waited
+   * for a setup job: that setup job's key (`<key>:setup`, then `:setup:2`, ...) replays
+   * its id, and the body that waits for it is sent again, which replays the job. A setup
+   * key that replays nothing started a new setup job: it is cancelled, and the first
+   * error thrown.
+   */
+  async #submitReady(ready, key, ctx) {
+    try {
+      return await this.#submit(ready[0], ready[1], { key });
+    } catch (e) {
+      if (!isKeyReused(e) || ready[1] || !ready.retryWithSetup || !ctx?.ownKey) throw e;
+      for (let n = 1; n <= SETUP_KEY_TRIES; n++) {
+        const setup = await this.#submit(ready.setupBody, "", { key: setupIdempotencyKey(key, n) });
+        const id = String(setup.id);
+        if (!setup.replayed || setup.ownReplay) {
+          await this.cancelQuietly(id); // no earlier call made one under this key
+          throw e;
+        }
+        try {
+          return await this.#submit(ready.retryWithSetup(id), id, { key });
+        } catch (r) {
+          if (!isKeyReused(r)) throw r;
+        }
+      }
+      throw e;
     }
   }
 
@@ -914,7 +979,13 @@ export class Client {
       await this.#releaseSetup(ctx);
       if (!(await this.#artifactsReady(project, ps.artifacts))) setup = await this.#setupFor(slot, ps, project, ctx);
     }
-    return [gpuSetup.addPackages(body, ps, project, setup || null), setup];
+    const ready = [gpuSetup.addPackages(body, ps, project, setup || null), setup];
+    if (!setup) {
+      // For #submitReady: the same job as it was sent when it waited for a setup job.
+      Object.defineProperty(ready, "setupBody", { get: () => gpuSetup.setupJob(ps, project) });
+      Object.defineProperty(ready, "retryWithSetup", { value: (id) => gpuSetup.addPackages(body, ps, project, id) });
+    }
+    return ready;
   }
 
   // GPU package setup jobs this client submitted, by project and package set: jobs that
@@ -968,8 +1039,11 @@ export class Client {
     for (let n = 1; ; n++) {
       const job = await this.#submit(body, "", { key: setupIdempotencyKey(key, n) });
       const id = String(job.id);
-      if (!job.replayed || job.ownReplay) return { id, created: true };
-      if (await this.#setupAlive(id, { strict: true })) return { id, created: false };
+      if (!job.replayed) return { id, created: true };
+      // A replay may be an earlier call's job, even after this call's own retry (its
+      // first try may never have arrived): check it can still finish. One that answers
+      // this call's retry is taken as this call's (`created`), to cancel if it gives up.
+      if (await this.#setupAlive(id, { strict: true })) return { id, created: Boolean(job.ownReplay) };
       if (n >= SETUP_KEY_TRIES) {
         throw new PogoroError(0, "setup_unavailable", `the setup jobs under this idempotency key (${n} of them) all ended without installing the packages; use a new key`);
       }
@@ -983,10 +1057,13 @@ export class Client {
   async #setupAlive(id, { strict = false } = {}) {
     try {
       const job = await this.get(id);
+      if (strict && (!job || typeof job.status !== "string")) throw new PogoroError(0, "decode", `setup job ${id}: the read answered no job`);
       // Strict (a replay from an earlier call): one that already succeeded did not leave
       // the packages (they were checked first), so it is no use either.
       return !TERMINAL_STATUSES.has(job?.status) || (!strict && job.status === "succeeded");
     } catch (e) {
+      // Strict (deciding whether a replay can be used): an unanswered read is not a guess.
+      if (strict) throw e;
       return !(e instanceof PogoroError) || isTransient(e);
     }
   }
@@ -1084,10 +1161,10 @@ export class Client {
   }
 
   /** Follow a job `run` returned to its Result, keeping what the SDK set on it. */
-  async #finish(job, followOptions, detach) {
+  async #finish(job, followOptions) {
     let r;
     try {
-      r = await this.#follow(job.id, followOptions, detach);
+      r = await this.follow(job.id, followOptions);
     } finally {
       TRANSFER_STOPS.get(job)?.();
     }
@@ -1098,12 +1175,7 @@ export class Client {
   }
 
   /** Wait for a submitted job while reading its logs; see `invoke`. */
-  follow(jobId, options = {}) {
-    return this.#follow(jobId, options, undefined);
-  }
-
-  // follow; `detach` (runMany) ends the wait without cancelling the job.
-  async #follow(jobId, { timeout = 600, maxCostUsd, maxOutputBytes = 1 << 20, onLog, signal, cancelOnExit = true } = {}, detach) {
+  async follow(jobId, { timeout = 600, maxCostUsd, maxOutputBytes = 1 << 20, onLog, signal, cancelOnExit = true } = {}) {
     const limit = maxCostUsd == null ? undefined : Math.round(maxCostUsd * 1e6);
     const out = new OutputTail(maxOutputBytes);
     let seq = 0;
@@ -1121,7 +1193,7 @@ export class Client {
     };
     let job;
     try {
-      job = await this.wait(jobId, { timeout, maxCostMicros: limit, onPoll: drain, signal: anySignal([signal, detach]) });
+      job = await this.wait(jobId, { timeout, maxCostMicros: limit, onPoll: drain, signal });
     } catch (e) {
       // Only the caller's own limits stop the job: its deadline or its signal. A failed
       // read (a 401, a 404) is thrown with the job left as it is; BudgetExceeded has
@@ -1148,9 +1220,10 @@ export class Client {
    * API key is at its limit of jobs at once is submitted again when one finishes, so
    * `parallel` may be higher than that limit. A failed job is a Result like any
    * other. An error (a refused submit, a failed read, an item's own timeout) stops new
-   * submits and is thrown at once; jobs already running are left to run, not cancelled
-   * (only `signal` and the total `maxCostUsd` cancel them). With `keepGoing: true` the
-   * error is put in its item's place while the rest run.
+   * submits, and is thrown once the jobs already running have ended: they are followed
+   * to their end under their own `timeout` and `maxCostUsd` and the total, not cancelled
+   * (only `signal` and the total `maxCostUsd` cancel them early). With `keepGoing: true`
+   * the error is put in its item's place while the rest run.
    * `onDone(index, result)` is called as each one ends, and `onProgress(counts)` each
    * time a job starts or ends. Aborting `signal` cancels the jobs that started and
    * throws its reason. An item object may carry its own `idempotencyKey`; an item
@@ -1219,8 +1292,9 @@ export class Client {
     signal?.throwIfAborted();
     const limit = maxCostUsd == null ? undefined : Math.round(maxCostUsd * 1e6);
     // Aborted to stop every item: their waits end and their jobs are cancelled (the
-    // caller's signal, the total budget). `detaching` ends the waits only: after another
-    // error the jobs that are running are left to run.
+    // caller's signal, the total budget). After another error, `detaching` only wakes
+    // items waiting for a key-limit slot: nothing new is submitted, and the jobs that
+    // are running are followed to their end under their own timeout and budgets.
     const stopping = new AbortController();
     const detaching = new AbortController();
     const counts = { total: items.length, done: 0, failed: 0, running: 0, costUsd: 0 };
@@ -1248,8 +1322,16 @@ export class Client {
         cmd = command;
         opts = { ...opts, ...own };
       }
-      const { maxCostUsd: perJob, maxOutputBytes, onLog, signal: own, timeout: jobTimeout = timeout, ...submit } = opts;
-      const itemSignal = anySignal([stopping.signal, own]);
+      const itemLink = linkSignals([stopping.signal, opts.signal]);
+      try {
+        return await runItem(i, cmd, opts, itemLink.signal);
+      } finally {
+        itemLink.dispose();
+      }
+    };
+
+    const runItem = async (i, cmd, opts, itemSignal) => {
+      const { maxCostUsd: perJob, maxOutputBytes, onLog, signal: _own, timeout: jobTimeout = timeout, ...submit } = opts;
       // One key for every try of this item: a refused submit is not stored, so
       // trying it again with the same key is a new submit.
       submit.idempotencyKey ??= newIdempotencyKey();
@@ -1265,12 +1347,14 @@ export class Client {
             break;
           } catch (e) {
             if (!(e instanceof KeyLimitExceeded) || e.limit !== "concurrent_jobs") throw e;
-            const pause = anySignal([itemSignal, detaching.signal]);
+            const pause = linkSignals([itemSignal, detaching.signal]);
             try {
-              await unlessAborted(this.sleep(delay, pause), pause); // a slot frees when one of ours ends
+              await unlessAborted(this.sleep(delay, pause.signal), pause.signal); // a slot frees when one of ours ends
             } catch (s) {
               if (stop !== null && !itemSignal.aborted) return; // the batch stopped: submit no more
               throw s;
+            } finally {
+              pause.dispose();
             }
             delay = Math.min(delay * 2, 30);
           }
@@ -1286,7 +1370,7 @@ export class Client {
       progress();
       let r;
       try {
-        r = await this.#finish(job, { timeout: jobTimeout, maxCostUsd: perJob, maxOutputBytes, onLog, signal: itemSignal }, detaching.signal);
+        r = await this.#finish(job, { timeout: jobTimeout, maxCostUsd: perJob, maxOutputBytes, onLog, signal: itemSignal });
       } finally {
         counts.running--;
       }
@@ -1389,12 +1473,9 @@ export class Client {
     }
   }
 
-  /**
-   * GET /v1/jobs/{id}. `signal` ends the read (and its retries) when it aborts; `until`
-   * (performance.now() seconds) stops retrying past that time.
-   */
-  async get(jobId, { signal, until } = {}) {
-    return (await this.exchange("GET", `/jobs/${encodeURIComponent(jobId)}`, undefined, undefined, { signal, until })).data;
+  /** GET /v1/jobs/{id}. `signal` ends the read (and its retries) when it aborts. */
+  async get(jobId, { signal } = {}) {
+    return (await this.exchange("GET", `/jobs/${encodeURIComponent(jobId)}`, undefined, undefined, { signal })).data;
   }
 
   async cancel(jobId) {
@@ -1423,7 +1504,8 @@ export class Client {
       signal?.throwIfAborted();
       let job;
       try {
-        job = await this.get(jobId, { signal, until: deadline });
+        // Not retried past the deadline (`until`), so the wait ends on time.
+        job = (await this.exchange("GET", `/jobs/${encodeURIComponent(jobId)}`, undefined, undefined, { signal, until: deadline })).data;
         if (!job || typeof job !== "object" || typeof job.status !== "string") {
           throw new PogoroError(0, "decode", "the job read answered no job");
         }
@@ -1729,6 +1811,7 @@ export class Client {
     } catch (e) {
       resp.abortTransfer?.(e);
       resp.body?.cancel?.()?.catch?.(() => {});
+      out?.on("error", () => {}); // a write still pending fails once destroyed: not an error now
       out?.destroy();
       try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
       throw e;
@@ -1996,13 +2079,14 @@ function errorFrom(status, raw) {
 async function readBody(resp, idleMs, abort, sink) {
   if (!resp.body?.getReader) {
     const all = new Uint8Array(await resp.arrayBuffer());
+    checkLength(resp, all.length);
     if (!sink) return all;
     await sink(all);
     return new Uint8Array(0);
   }
   const reader = resp.body.getReader();
   const chunks = [];
-  let size = 0, timer, idle = false;
+  let size = 0, got = 0, timer, idle = false;
   const arm = () => {
     clearTimeout(timer);
     timer = setTimeout(() => {
@@ -2022,6 +2106,7 @@ async function readBody(resp, idleMs, abort, sink) {
       }
       if (idle) break;
       if (r.done) break;
+      got += r.value.length;
       if (sink) {
         clearTimeout(timer); // a slow disk is not a stalled transfer
         try {
@@ -2039,6 +2124,7 @@ async function readBody(resp, idleMs, abort, sink) {
     clearTimeout(timer);
   }
   if (idle) throw new PogoroError(0, "timeout", `storage transfer stalled: no data for ${Math.round(idleMs / 1000)} s`);
+  checkLength(resp, got);
   const out = new Uint8Array(size);
   let off = 0;
   for (const c of chunks) {
@@ -2121,6 +2207,21 @@ function checkArtifact(id, rec, size, sha256) {
   }
   if (digest.startsWith("sha256:") && digest.slice(7).toLowerCase() !== sha256) {
     throw new PogoroError(0, "artifact_mismatch", `artifact ${id}: its SHA-256 is not the one recorded`, { artifact_id: id });
+  }
+}
+
+/**
+ * Throws when the body ended short of the Content-Length the answer gave (the server
+ * closed the connection early). An encoded body (gzip, ...) is not checked: fetch
+ * decodes it, and the length counts the encoded bytes.
+ */
+function checkLength(resp, got) {
+  const h = resp.headers;
+  if (!h?.get || h.get("content-encoding")) return;
+  const want = h.get("content-length");
+  if (want === null || !/^\d+$/.test(want.trim())) return;
+  if (Number(want) !== got) {
+    throw new PogoroError(0, "connection", `the answer ended after ${got} of its ${Number(want)} bytes`);
   }
 }
 
