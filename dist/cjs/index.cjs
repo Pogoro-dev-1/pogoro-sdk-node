@@ -2895,7 +2895,9 @@ var MANIFEST_MAX_FILE_BYTES = 16 * 2 ** 30;
 var MULTIPART_MAX_PART_BYTES = 64 << 20;
 var MULTIPART_PUT_ATTEMPTS = 3;
 var MULTIPART_PUT_MIN_TIMEOUT_S = 600;
+var SETUP_KEY_TRIES = 5;
 var DEFAULT_TRANSFER_IDLE_S = 60;
+var MAX_TIMER_MS = 2 ** 31 - 1;
 var MIN_PUT_BYTES_PER_S = 64 << 10;
 var RELAY_TICKET_TIMEOUT_S = 40;
 var TRANSFER_STOPS = /* @__PURE__ */ new WeakMap();
@@ -3116,8 +3118,6 @@ function unlessAborted(promise, signal) {
   if (!signal) return promise;
   return new Promise((ok, fail) => {
     const stop = () => fail(signal.reason);
-    if (signal.aborted) return stop();
-    signal.addEventListener("abort", stop, { once: true });
     Promise.resolve(promise).then(
       (v) => {
         signal.removeEventListener("abort", stop);
@@ -3128,6 +3128,8 @@ function unlessAborted(promise, signal) {
         fail(e);
       }
     );
+    if (signal.aborted) return stop();
+    signal.addEventListener("abort", stop, { once: true });
   });
 }
 function anySignal(signals) {
@@ -3175,6 +3177,9 @@ var Client = class {
     this.sleep = opts.sleep ?? defaultSleep;
     this.fetch = opts.fetch ?? globalThis.fetch;
     this.transferTimeout = opts.transferTimeout ?? DEFAULT_TRANSFER_IDLE_S;
+    if (!(Number.isFinite(this.transferTimeout) && this.transferTimeout > 0)) {
+      throw new RangeError(`transferTimeout must be a number of seconds above 0 (got ${opts.transferTimeout})`);
+    }
     this.gpuEnabled = opts.gpuEnabled == null ? ["1", "true", "yes", "on"].includes(getenv("GPU_ENABLED", env).toLowerCase()) : Boolean(opts.gpuEnabled);
     this.relayPublicKeys = opts.relayPublicKeys ?? String(env[PUBLIC_KEYS_ENV] ?? "").trim();
     this.relayLookup = opts.relayLookup ?? null;
@@ -3188,7 +3193,7 @@ var Client = class {
    * `{ data, headers }` of a request. One with `idempotencyKey` is retried like a GET,
    * since a repeat cannot make a second job.
    */
-  async exchange(method, path2, body, query, { idempotencyKey = "", timeout } = {}) {
+  async exchange(method, path2, body, query, { idempotencyKey = "", timeout, signal, until } = {}) {
     let url2 = this.baseUrl + "/v1" + path2;
     if (query) {
       const q = new URLSearchParams();
@@ -3206,16 +3211,23 @@ var Client = class {
     const safe = method === "GET" || Boolean(idempotencyKey);
     const statuses = idempotencyKey ? KEYED_RETRY_STATUSES : RETRY_STATUSES;
     for (let attempt = 0; ; attempt++) {
+      signal?.throwIfAborted();
       let err, retryable, retryAfter = null;
       try {
-        const resp = await this.fetch(url2, { method, headers, body: data, redirect: "manual", signal: AbortSignal.timeout((timeout ?? this.timeout) * 1e3) });
-        if (isRedirect(resp)) throw redirectRefused(resp, url2);
+        const limit = AbortSignal.timeout((timeout ?? this.timeout) * 1e3);
+        const resp = await this.fetch(url2, { method, headers, body: data, redirect: "manual", signal: signal ? anySignal([signal, limit]) : limit });
+        if (isRedirect(resp)) {
+          resp.body?.cancel?.()?.catch?.(() => {
+          });
+          throw redirectRefused(resp, url2);
+        }
         const raw = await resp.text();
-        if (resp.ok) return { data: raw ? JSON.parse(raw) : null, headers: resp.headers };
+        if (resp.ok) return { data: raw ? JSON.parse(raw) : null, headers: resp.headers, retried: attempt > 0 };
         err = errorFrom(resp.status, raw);
         retryable = statuses.has(resp.status) && (safe || resp.status === 429) && !NO_RETRY_CODES.has(err.code);
         retryAfter = parseRetryAfter(resp.headers.get("retry-after"));
       } catch (e) {
+        if (signal?.aborted) throw signal.reason;
         if (e instanceof PogoroError && e.code === "redirect_refused") throw e;
         if (e instanceof SyntaxError) throw new PogoroError(0, "decode", e.message);
         if (!safe) throw new PogoroError(0, "connection", String(e?.message ?? e));
@@ -3224,7 +3236,9 @@ var Client = class {
       }
       if (!retryable || attempt >= this.maxRetries) throw err;
       const delay = Math.min(this.retryMax, this.retryBase * 2 ** attempt);
-      await this.sleep(retryAfter !== null ? Math.min(this.retryMax, Math.max(delay, retryAfter)) : delay * (0.5 + Math.random() * 0.5));
+      const wait = retryAfter !== null ? Math.min(this.retryMax, Math.max(delay, retryAfter)) : delay * (0.5 + Math.random() * 0.5);
+      if (until !== void 0 && performance.now() / 1e3 + wait >= until) throw err;
+      await unlessAborted(this.sleep(wait, signal), signal);
     }
   }
   // -- jobs ---------------------------------------------------------------
@@ -3410,9 +3424,19 @@ var Client = class {
   async #submit(body, setupJob2 = "", { key = "", fallback = "" } = {}) {
     const plan = body.relay_client_key ? this.#relayPlans.get(body.relay_client_key) : void 0;
     if (plan) body = await plan.check(body);
-    const { data: job, headers } = await this.exchange("POST", "/jobs", body, void 0, { idempotencyKey: key || newIdempotencyKey() });
+    let answer;
+    try {
+      answer = await this.exchange("POST", "/jobs", body, void 0, { idempotencyKey: key || newIdempotencyKey() });
+    } catch (e) {
+      if (setupJob2 && !isRefusal(e)) {
+        for (const s of this.#setups.values()) if (s.id === setupJob2) s.needed = true;
+      }
+      throw e;
+    }
+    const { data: job, headers, retried } = answer;
     if (job && typeof job === "object") {
       job.replayed = String(headers?.get?.(REPLAYED_HEADER) ?? "").trim().toLowerCase() === "true";
+      if (job.replayed && retried) Object.defineProperty(job, "ownReplay", { value: true, enumerable: false });
       if (fallback) job.fallback = fallback;
       if (setupJob2) job.setupJob = setupJob2;
       if (plan && body.transport === "relay" && job.id) {
@@ -3667,11 +3691,7 @@ var Client = class {
       const mine = !entry;
       if (mine) {
         entry = { id: "", created: false, holders: 0, needed: false };
-        entry.ready = (async () => {
-          const job = await this.#submit(setupJob(ps, project), "", { key: setupIdempotencyKey(ctx.key || newIdempotencyKey()) });
-          entry.id = String(job.id);
-          entry.created = !job.replayed;
-        })();
+        entry.ready = this.#newSetup(ps, project, ctx.key || newIdempotencyKey()).then((r) => Object.assign(entry, r));
         this.#setups.set(slot, entry);
       }
       entry.holders++;
@@ -3695,13 +3715,31 @@ var Client = class {
     }
   }
   /**
+   * Submit a setup job for `ps` under `<key>:setup`: `{ id, created }`. A replay is an
+   * earlier call's job: it is used only while it can still finish, and else a new one is
+   * submitted under the next key (`<key>:setup:2`, `:3`, ...), so a retry never waits
+   * for a setup job that was cancelled or failed. `created` says this call made it.
+   */
+  async #newSetup(ps, project, key) {
+    const body = setupJob(ps, project);
+    for (let n = 1; ; n++) {
+      const job = await this.#submit(body, "", { key: setupIdempotencyKey(key, n) });
+      const id = String(job.id);
+      if (!job.replayed || job.ownReplay) return { id, created: true };
+      if (await this.#setupAlive(id, { strict: true })) return { id, created: false };
+      if (n >= SETUP_KEY_TRIES) {
+        throw new PogoroError(0, "setup_unavailable", `the setup jobs under this idempotency key (${n} of them) all ended without installing the packages; use a new key`);
+      }
+    }
+  }
+  /**
    * Whether a job can still wait for setup job `id`: it has not failed, been cancelled
    * or been lost. An unanswered read counts as yes.
    */
-  async #setupAlive(id) {
+  async #setupAlive(id, { strict = false } = {}) {
     try {
       const job = await this.get(id);
-      return !TERMINAL_STATUSES.has(job?.status) || job.status === "succeeded";
+      return !TERMINAL_STATUSES.has(job?.status) || !strict && job.status === "succeeded";
     } catch (e) {
       return !(e instanceof PogoroError) || isTransient(e);
     }
@@ -3794,10 +3832,10 @@ ${text}
     return this.#finish(job, { timeout, maxCostUsd, maxOutputBytes, onLog, signal });
   }
   /** Follow a job `run` returned to its Result, keeping what the SDK set on it. */
-  async #finish(job, followOptions) {
+  async #finish(job, followOptions, detach) {
     let r;
     try {
-      r = await this.follow(job.id, followOptions);
+      r = await this.#follow(job.id, followOptions, detach);
     } finally {
       TRANSFER_STOPS.get(job)?.();
     }
@@ -3807,7 +3845,11 @@ ${text}
     return out;
   }
   /** Wait for a submitted job while reading its logs; see `invoke`. */
-  async follow(jobId, { timeout = 600, maxCostUsd, maxOutputBytes = 1 << 20, onLog, signal, cancelOnExit = true } = {}) {
+  follow(jobId, options = {}) {
+    return this.#follow(jobId, options, void 0);
+  }
+  // follow; `detach` (runMany) ends the wait without cancelling the job.
+  async #follow(jobId, { timeout = 600, maxCostUsd, maxOutputBytes = 1 << 20, onLog, signal, cancelOnExit = true } = {}, detach) {
     const limit = maxCostUsd == null ? void 0 : Math.round(maxCostUsd * 1e6);
     const out = new OutputTail(maxOutputBytes);
     let seq = 0;
@@ -3824,7 +3866,7 @@ ${text}
     };
     let job;
     try {
-      job = await this.wait(jobId, { timeout, maxCostMicros: limit, onPoll: drain, signal });
+      job = await this.wait(jobId, { timeout, maxCostMicros: limit, onPoll: drain, signal: anySignal([signal, detach]) });
     } catch (e) {
       if (cancelOnExit && (e instanceof WaitTimeout || signal?.aborted)) await this.cancelQuietly(jobId);
       throw e;
@@ -3846,8 +3888,10 @@ ${text}
    * running ones are cancelled and BudgetExceeded is thrown. A job refused because the
    * API key is at its limit of jobs at once is submitted again when one finishes, so
    * `parallel` may be higher than that limit. A failed job is a Result like any
-   * other; an error (a refused submit, a timeout) is thrown after the others are
-   * cancelled, or, with `keepGoing: true`, put in its place while the rest run.
+   * other. An error (a refused submit, a failed read, an item's own timeout) stops new
+   * submits and is thrown at once; jobs already running are left to run, not cancelled
+   * (only `signal` and the total `maxCostUsd` cancel them). With `keepGoing: true` the
+   * error is put in its item's place while the rest run.
    * `onDone(index, result)` is called as each one ends, and `onProgress(counts)` each
    * time a job starts or ends. Aborting `signal` cancels the jobs that started and
    * throws its reason. An item object may carry its own `idempotencyKey`; an item
@@ -3921,15 +3965,19 @@ ${text}
     signal?.throwIfAborted();
     const limit = maxCostUsd == null ? void 0 : Math.round(maxCostUsd * 1e6);
     const stopping = new AbortController();
+    const detaching = new AbortController();
     const counts = { total: items.length, done: 0, failed: 0, running: 0, costUsd: 0 };
     const progress = () => onProgress?.({ ...counts });
     let spent = 0, stop = null, next = 0;
-    const halt = (e) => {
-      if (stop !== null) return;
+    const halt = (e, { cancel = false } = {}) => {
+      if (stop !== null) {
+        if (cancel) stopping.abort();
+        return;
+      }
       stop = e;
-      stopping.abort();
+      (cancel ? stopping : detaching).abort();
     };
-    const onAbort = () => halt(signal.reason);
+    const onAbort = () => halt(signal.reason, { cancel: true });
     signal?.addEventListener("abort", onAbort, { once: true });
     const one = async (i) => {
       const item = items[i];
@@ -3955,7 +4003,13 @@ ${text}
             break;
           } catch (e) {
             if (!(e instanceof KeyLimitExceeded) || e.limit !== "concurrent_jobs") throw e;
-            await unlessAborted(this.sleep(delay, itemSignal), itemSignal);
+            const pause = anySignal([itemSignal, detaching.signal]);
+            try {
+              await unlessAborted(this.sleep(delay, pause), pause);
+            } catch (s) {
+              if (stop !== null && !itemSignal.aborted) return;
+              throw s;
+            }
             delay = Math.min(delay * 2, 30);
           }
         }
@@ -3970,7 +4024,7 @@ ${text}
       progress();
       let r;
       try {
-        r = await this.#finish(job, { timeout: jobTimeout, maxCostUsd: perJob, maxOutputBytes, onLog, signal: itemSignal });
+        r = await this.#finish(job, { timeout: jobTimeout, maxCostUsd: perJob, maxOutputBytes, onLog, signal: itemSignal }, detaching.signal);
       } finally {
         counts.running--;
       }
@@ -3982,7 +4036,7 @@ ${text}
       emit(i, r);
       onDone?.(i, r);
       progress();
-      if (limit !== void 0 && spent > limit) halt(new BudgetExceeded(r.job, limit));
+      if (limit !== void 0 && spent > limit) halt(new BudgetExceeded(r.job, limit), { cancel: true });
     };
     const worker = async () => {
       while (stop === null && next < items.length) {
@@ -4068,8 +4122,12 @@ ${text}
       if (!(e instanceof PogoroError)) throw e;
     }
   }
-  get(jobId) {
-    return this.request("GET", `/jobs/${encodeURIComponent(jobId)}`);
+  /**
+   * GET /v1/jobs/{id}. `signal` ends the read (and its retries) when it aborts; `until`
+   * (performance.now() seconds) stops retrying past that time.
+   */
+  async get(jobId, { signal, until } = {}) {
+    return (await this.exchange("GET", `/jobs/${encodeURIComponent(jobId)}`, void 0, void 0, { signal, until })).data;
   }
   async cancel(jobId) {
     await this.request("POST", `/jobs/${encodeURIComponent(jobId)}/cancel`);
@@ -4080,14 +4138,13 @@ ${text}
     return data?.jobs ?? [];
   }
   /**
-   * Poll until the job is terminal; the interval grows by `backoff` up to `maxPoll` seconds.
-   * With `maxCostMicros`, a job whose cost passes it is cancelled and BudgetExceeded thrown.
-   * `onPoll(job)` runs after each read. An aborted `signal` stops the wait at once (it does not cancel the job).
-   */
-  /**
-   * Poll a job until it ends; throws WaitTimeout at `timeout` seconds. A read that fails
-   * on its own (no answer, a timeout, 429, a 5xx) is tried again at the next poll, so a
-   * passing outage never ends the wait early; any other failed read is thrown.
+   * Poll until the job is terminal, or throw WaitTimeout at `timeout` seconds; the interval
+   * grows by `backoff` up to `maxPoll` seconds. A read that fails on its own (no answer, a
+   * timeout, 429, a 5xx, an answer that is not a job) is tried again at the next poll, so a
+   * passing outage never ends the wait early; any other failed read is thrown. With
+   * `maxCostMicros`, a job whose cost passes it is cancelled and BudgetExceeded thrown.
+   * `onPoll(job)` runs after each read. An aborted `signal` stops the wait at once, even
+   * mid-read (it does not cancel the job).
    */
   async wait(jobId, { timeout = 600, poll = 1, backoff = 1.5, maxPoll = 15, maxCostMicros, onPoll, signal } = {}) {
     const deadline = performance.now() / 1e3 + timeout;
@@ -4096,8 +4153,12 @@ ${text}
       signal?.throwIfAborted();
       let job;
       try {
-        job = await this.get(jobId);
+        job = await this.get(jobId, { signal, until: deadline });
+        if (!job || typeof job !== "object" || typeof job.status !== "string") {
+          throw new PogoroError(0, "decode", "the job read answered no job");
+        }
       } catch (e) {
+        if (signal?.aborted) throw signal.reason;
         if (!isTransient(e)) throw e;
         const now2 = performance.now() / 1e3;
         if (now2 >= deadline) {
@@ -4281,7 +4342,7 @@ ${text}
   }
   // How long a PUT of `n` bytes may take to answer: its upload progress cannot be seen.
   #putMs(n) {
-    return Math.max(this.#idleMs(), MULTIPART_PUT_MIN_TIMEOUT_S * 1e3, n / MIN_PUT_BYTES_PER_S * 1e3);
+    return Math.min(MAX_TIMER_MS, Math.max(this.#idleMs(), MULTIPART_PUT_MIN_TIMEOUT_S * 1e3, n / MIN_PUT_BYTES_PER_S * 1e3));
   }
   // One part to its presigned URL. Throws { status, why } with no URL in it: the URL carries a signature.
   async #putSigned(p, part2) {
@@ -4327,6 +4388,7 @@ ${text}
    */
   async downloadArtifact(artifactId, { verify = false } = {}) {
     const want = verify ? await this.getArtifact(artifactId) : null;
+    if (want) checkArtifactRecord(artifactId, want);
     const { url: url2 } = await this.request("GET", `/artifacts/${encodeURIComponent(artifactId)}/get`);
     const bytes = await this.raw(url2, { method: "GET" });
     if (want) checkArtifact(artifactId, want, bytes.length, await sha256Async(bytes));
@@ -4341,29 +4403,28 @@ ${text}
   async saveArtifact(artifactId, file, { verify = true } = {}) {
     const fs2 = needBuiltin("fs", "saveArtifact"), crypto2 = needBuiltin("crypto", "saveArtifact");
     const want = verify ? await this.getArtifact(artifactId) : null;
+    if (want) checkArtifactRecord(artifactId, want);
+    const limit = typeof want?.size_bytes === "number" ? want.size_bytes : Infinity;
     const { url: url2 } = await this.request("GET", `/artifacts/${encodeURIComponent(artifactId)}/get`);
     const resp = await this.#transfer(url2, { method: "GET" });
     if (!resp.ok) {
-      const buf = await readBody(resp, this.#idleMs(), resp.abortTransfer);
+      const buf = await readBody(resp, this.#idleMs(), resp.abortTransfer).catch(() => new Uint8Array(0));
       throw new PogoroError(resp.status, "storage", new TextDecoder().decode(buf.slice(0, 200)));
     }
     const tmp = `${file}.pgr-${randomHex(6)}.part`;
-    const out = fs2.createWriteStream(tmp, { flags: "wx", mode: 384 });
-    const opened = new Promise((ok, fail) => {
-      out.once("open", ok);
-      out.once("error", fail);
-    });
+    let out;
     const h = crypto2.createHash("sha256");
     let size = 0;
     try {
-      await opened;
+      out = fs2.createWriteStream(tmp, { flags: "wx", mode: 384 });
+      await onceEvent(out, "open");
       await readBody(resp, this.#idleMs(), resp.abortTransfer, async (chunk) => {
-        h.update(chunk);
         size += chunk.length;
-        if (!out.write(chunk)) await new Promise((ok, fail) => {
-          out.once("drain", ok);
-          out.once("error", fail);
-        });
+        if (size > limit) {
+          throw new PogoroError(0, "artifact_mismatch", `artifact ${artifactId}: more than the ${limit} bytes its record says`, { artifact_id: artifactId });
+        }
+        h.update(chunk);
+        if (!out.write(chunk)) await onceEvent(out, "drain");
       });
       await new Promise((ok, fail) => out.end((e) => e ? fail(e) : ok()));
       const sha2562 = h.digest("hex");
@@ -4371,7 +4432,10 @@ ${text}
       fs2.renameSync(tmp, file);
       return { path: file, size, sha256: sha2562 };
     } catch (e) {
-      out.destroy();
+      resp.abortTransfer?.(e);
+      resp.body?.cancel?.()?.catch?.(() => {
+      });
+      out?.destroy();
       try {
         fs2.rmSync(tmp, { force: true });
       } catch {
@@ -4389,9 +4453,10 @@ ${text}
     if (!resp.ok) throw new PogoroError(resp.status, "storage", new TextDecoder().decode(buf.slice(0, 200)));
     return buf;
   }
+  // The idle timeout in ms, within what a timer can hold (about 24.8 days).
   #idleMs() {
     const s = Number(this.transferTimeout);
-    return (Number.isFinite(s) && s > 0 ? s : DEFAULT_TRANSFER_IDLE_S) * 1e3;
+    return Math.min(MAX_TIMER_MS, (Number.isFinite(s) && s > 0 ? s : DEFAULT_TRANSFER_IDLE_S) * 1e3);
   }
   /**
    * fetch a presigned URL: https checked, no Authorization, and a timer that gives up
@@ -4400,8 +4465,9 @@ ${text}
    */
   async #transfer(url2, init, { firstByteMs } = {}) {
     checkTransferUrl(url2, this.allowInsecure);
-    const headers = {};
-    for (const [k, v] of Object.entries(init.headers ?? {})) if (k.toLowerCase() !== "authorization") headers[k] = String(v);
+    const h = new Headers(init.headers ?? {});
+    h.delete("authorization");
+    const headers = Object.fromEntries(h.entries());
     const ctl = new AbortController();
     const outer = init.signal;
     const onOuter = () => ctl.abort(outer.reason);
@@ -4628,7 +4694,13 @@ async function readBody(resp, idleMs, abort, sink) {
       if (r.done) break;
       if (sink) {
         clearTimeout(timer);
-        await sink(r.value);
+        try {
+          await sink(r.value);
+        } catch (e) {
+          reader.cancel().catch(() => {
+          });
+          throw e;
+        }
         continue;
       }
       chunks.push(r.value);
@@ -4648,35 +4720,62 @@ async function readBody(resp, idleMs, abort, sink) {
 }
 var OutputTail = class {
   constructor(max) {
-    this.max = Math.max(0, Number(max) || 0);
+    this.max = Math.max(0, Math.trunc(Number(max)) || 0);
     this.chunks = [];
     this.size = 0;
     this.dropped = false;
   }
   push(text) {
-    let bytes = utf8Length(text);
-    if (bytes > this.max) {
-      const raw = new TextEncoder().encode(text);
-      text = new TextDecoder().decode(raw.subarray(raw.length - this.max)).replace(/^\uFFFD+/, "");
-      bytes = utf8Length(text);
-      this.dropped = true;
+    let bytes = new TextEncoder().encode(text);
+    if (bytes.length >= this.max) {
+      if (bytes.length > this.max || this.size > 0) this.dropped = true;
+      bytes = bytes.subarray(bytes.length - this.max);
+      this.chunks = [];
+      this.size = 0;
     }
-    this.chunks.push([text, bytes]);
-    this.size += bytes;
-    while (this.chunks.length > 1 && this.size - this.chunks[0][1] >= this.max) {
-      this.size -= this.chunks.shift()[1];
+    this.chunks.push(bytes);
+    this.size += bytes.length;
+    while (this.chunks.length > 1 && this.size - this.chunks[0].length >= this.max) {
+      this.size -= this.chunks.shift().length;
       this.dropped = true;
     }
   }
-  /** `[text, truncated]`. */
+  /** `[text, truncated]`: the last `max` bytes, decoded (a character cut at the start is left out). */
   text() {
-    const all = this.chunks.map((c) => c[0]).join("");
-    if (this.size <= this.max) return [all, this.dropped];
-    const raw = new TextEncoder().encode(all);
-    return [new TextDecoder().decode(raw.subarray(raw.length - this.max)).replace(/^\uFFFD+/, ""), true];
+    const all = new Uint8Array(this.size);
+    let off = 0;
+    for (const c of this.chunks) {
+      all.set(c, off);
+      off += c.length;
+    }
+    const truncated = this.dropped || all.length > this.max;
+    const tail = all.length > this.max ? all.subarray(all.length - this.max) : all;
+    const text = new TextDecoder().decode(tail);
+    return [truncated ? text.replace(/^\uFFFD+/, "") : text, truncated];
   }
 };
+function onceEvent(em, event) {
+  return new Promise((ok, fail) => {
+    const done = () => {
+      em.off("error", bad);
+      ok();
+    };
+    const bad = (e) => {
+      em.off(event, done);
+      fail(e);
+    };
+    em.once(event, done);
+    em.once("error", bad);
+  });
+}
+function checkArtifactRecord(id, rec) {
+  const digest = String(rec?.digest ?? "");
+  if (!/^sha256:[0-9a-fA-F]{64}$/.test(digest) && typeof rec?.size_bytes !== "number") {
+    throw new PogoroError(0, "artifact_mismatch", `artifact ${id} has no recorded SHA-256 or size to check (not complete?)`, { artifact_id: id });
+  }
+}
 function checkArtifact(id, rec, size, sha2562) {
+  checkArtifactRecord(id, rec);
   const wantSize = rec?.size_bytes;
   const digest = String(rec?.digest ?? "");
   if (typeof wantSize === "number" && wantSize !== size) {
@@ -4684,9 +4783,6 @@ function checkArtifact(id, rec, size, sha2562) {
   }
   if (digest.startsWith("sha256:") && digest.slice(7).toLowerCase() !== sha2562) {
     throw new PogoroError(0, "artifact_mismatch", `artifact ${id}: its SHA-256 is not the one recorded`, { artifact_id: id });
-  }
-  if (!digest && typeof wantSize !== "number") {
-    throw new PogoroError(0, "artifact_mismatch", `artifact ${id} has no recorded size or digest (not complete?)`, { artifact_id: id });
   }
 }
 function parseRetryAfter(v) {
@@ -4697,7 +4793,7 @@ function parseRetryAfter(v) {
   return Number.isFinite(n) ? n : null;
 }
 function isRedirect(resp) {
-  return resp.type === "opaqueredirect" || resp.status >= 300 && resp.status < 400;
+  return resp.type === "opaqueredirect" || resp.status >= 300 && resp.status < 400 && resp.status !== 304;
 }
 function redirectRefused(resp, from, what = "the server") {
   let where = "another address";
@@ -4716,7 +4812,7 @@ function redirectRefused(resp, from, what = "the server") {
 }
 function isTransient(e) {
   if (!(e instanceof PogoroError)) return false;
-  if (e.status === 0) return e.code === "connection";
+  if (e.status === 0) return e.code === "connection" || e.code === "decode";
   return e.status === 429 || e.status >= 500;
 }
 function checkTransferUrl(url2, allowInsecure) {
@@ -4794,9 +4890,13 @@ function checkIdempotencyKey(key) {
   if (typeof key !== "string" || !KEY_RE.test(key)) throw new RangeError("idempotencyKey must be 1 to 128 characters of A-Z a-z 0-9 _ . : -");
   return key;
 }
-function setupIdempotencyKey(key) {
-  if (key.length + 6 <= 128) return key + ":setup";
-  return sha256Hex(key) + ":setup";
+function setupIdempotencyKey(key, attempt = 1) {
+  const suffix = attempt > 1 ? `:setup:${attempt}` : ":setup";
+  if (key.length + suffix.length <= 128) return key + suffix;
+  return sha256Hex(key) + suffix;
+}
+function isRefusal(e) {
+  return e instanceof PogoroError && e.status >= 400 && e.status < 500;
 }
 function isKeyReused(e) {
   return e instanceof IdempotencyKeyReused || e instanceof PogoroError && e.code === "idempotency_key_reused";

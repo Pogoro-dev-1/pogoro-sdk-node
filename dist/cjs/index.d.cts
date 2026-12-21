@@ -589,11 +589,11 @@ export function checkIdempotencyKey(key: string): string;
  * Returns what 0.4.0 used: `key:cpu` (a SHA-256 of a long key, plus ":cpu").
  */
 export function fallbackIdempotencyKey(key: string): string;
-/** The key of a GPU job's setup job: `key:setup` (a SHA-256 of a long key, plus ":setup"). */
-export function setupIdempotencyKey(key: string): string;
+/** The key of a GPU job's setup job: `key:setup`, or `key:setup:N` for `attempt` N > 1 (a SHA-256 of a long key, plus the suffix). */
+export function setupIdempotencyKey(key: string, attempt?: number): string;
 /** A Retry-After header in seconds; null when absent, negative, not finite or not a number of seconds. */
 export function parseRetryAfter(value: string | null | undefined): number | null;
-/** Whether an error may pass on its own (no answer, a timeout, 429, a 5xx); waits keep polling through these. */
+/** Whether an error may pass on its own (no answer, a timeout, an unreadable answer, 429, a 5xx); waits keep polling through these. */
 export function isTransient(error: unknown): boolean;
 export const IDEMPOTENCY_HEADER: "Idempotency-Key";
 export const REPLAYED_HEADER: "Idempotent-Replayed";

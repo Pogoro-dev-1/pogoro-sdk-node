@@ -94,7 +94,7 @@ test("presigned URLs: https only (loopback aside), and never the API key", async
   assert.equal(new TextDecoder().decode(await c.downloadArtifact("a2")), "data");
   await c.raw("https://storage.example/blob", { method: "GET", headers: { Authorization: "Bearer leak", Range: "bytes=0-0" } });
   for (const h of blobs) assert.ok(!Object.keys(h).some((k) => k.toLowerCase() === "authorization"));
-  assert.equal(blobs.at(-1).Range, "bytes=0-0");
+  assert.equal(blobs.at(-1).range, "bytes=0-0");
 });
 
 test("presigned transfers never follow a redirect, for GET or PUT", async () => {
