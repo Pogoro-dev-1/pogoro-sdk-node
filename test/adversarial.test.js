@@ -629,3 +629,44 @@ test("get, list and logs throw invalid_response for a 2xx that is not the answer
   reads = 0;
   assert.equal((await c.wait("j1", { timeout: 5 })).status, "succeeded");
 });
+
+test("a key ending in :cpu is refused everywhere: the server would give `a` the job of `a:cpu`", async () => {
+  // The server's rule: a key with no record of its own is answered with the job stored
+  // under `key:cpu`, bodies not compared.
+  const st = { keys: new Map(), jobs: new Map(), posts: [], n: 0 };
+  const fetch = async (url, init = {}) => {
+    const p = new URL(url).pathname.replace(/^\/v1/, "");
+    const m = init.method ?? "GET";
+    if (m === "POST" && p === "/jobs") {
+      const key = init.headers["Idempotency-Key"];
+      st.posts.push(key);
+      const prev = st.keys.get(key) ?? st.keys.get(key + ":cpu");
+      if (prev) return json(200, st.jobs.get(prev), { "Idempotent-Replayed": "true" });
+      const id = `j${++st.n}`;
+      st.jobs.set(id, { id, status: "succeeded", exit_code: 0, command: JSON.parse(init.body).command });
+      st.keys.set(key, id);
+      return json(201, st.jobs.get(id));
+    }
+    if (p.endsWith("/logs")) return json(200, { chunks: [], next_seq: 0 });
+    const j = st.jobs.get(p.split("/")[2]);
+    return j ? json(200, j) : apiErr(404, "not_found");
+  };
+  const c = new Client({ ...OPTS, fetch, sleep: async () => {} });
+  // The collision itself, with keys sent past the SDK's check.
+  const raw = (key, cmd) => c.exchange("POST", "/jobs", { image: "i", command: [cmd] }, undefined, { idempotencyKey: key });
+  const first = (await raw("x:cpu", "zero")).data;
+  assert.equal((await raw("x", "one")).data.id, first.id, "the fake models the server's fallback replay");
+  st.posts.length = 0;
+  const cpu = (e) => e instanceof RangeError && /:cpu/.test(e.message);
+  await assert.rejects(c.runMany([{ command: "echo zero", idempotencyKey: "a:cpu" }, { command: "echo one", idempotencyKey: "a" }]), cpu);
+  await assert.rejects(c.runMany([{ command: "echo one", idempotencyKey: "a" }, { command: "echo zero", idempotencyKey: "a:cpu" }]), cpu);
+  await assert.rejects(c.runEach([{ command: "echo one", idempotencyKey: "b" }, { command: "echo zero", idempotencyKey: "b:cpu" }]).next(), cpu);
+  await assert.rejects(c.run("echo hi", { idempotencyKey: "a:cpu" }), cpu);
+  await assert.rejects(c.invoke("echo hi", { idempotencyKey: "a:cpu" }), cpu);
+  await assert.rejects(c.submit({ image: "i", command: ["true"] }, { idempotencyKey: "a:cpu" }), cpu);
+  await assert.rejects(c.run("echo hi", { idempotencyKey: "0".repeat(64) + ":cpu" }), cpu);
+  assert.deepEqual(st.posts, [], "nothing was submitted");
+  // Keys that only contain :cpu are fine.
+  const ok = await c.runMany([{ command: "echo zero", idempotencyKey: "a:cpu:1" }, { command: "echo one", idempotencyKey: "a:cpux" }]);
+  assert.deepEqual(ok.map((r) => r.job.id), ["j2", "j3"]);
+});

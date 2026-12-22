@@ -80,6 +80,9 @@ jobs run, and it returns presigned URLs and relay tickets.
   exact body sent, and the server replays a key only for the same bytes. So a
   replayed setup job always ran that body; a different body under the key is
   refused, and the SDK moves to the next key. The SDK never cancels setup jobs.
+- The server answers a key with no record of its own with the job stored under
+  `key:cpu`, without comparing bodies. So caller keys ending in `:cpu` throw
+  `RangeError`: `a:cpu` and `a` would otherwise share one job and its output.
 
 **Your downloads.** `downloadArtifact(id, { verify: true })` and
 `saveArtifact` check the bytes against the size and SHA-256 that the server

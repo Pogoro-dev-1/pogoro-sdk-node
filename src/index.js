@@ -50,6 +50,8 @@ const MULTIPART_PUT_MIN_TIMEOUT_S = 600;
 // package set gets this many keys (`pgr-setup:<sha256>`, then `:2`, `:3`) for setup jobs
 // that ended without installing its packages.
 export const SETUP_KEY_PREFIX = "pgr-setup:";
+// Every server CPU fallback key ends with this; a caller's key may not.
+const CPU_KEY_SUFFIX = ":cpu";
 const SETUP_KEY_TRIES = 3;
 // A cancel after a wait ends gets the time left on the wait, and at least this long; a
 // wait's first read is made even with no time left, and given this long.
@@ -813,7 +815,8 @@ export class Client {
       api: {
         ticket: async (id, req) => (await this.exchange("POST", `/jobs/${encodeURIComponent(id)}/relay-ticket`, req, undefined, { timeout: RELAY_TICKET_TIMEOUT_S })).data,
         report: (id, req) => this.request("POST", `/jobs/${encodeURIComponent(id)}/transfer`, req),
-        job: (id) => this.get(id),
+        // A status answer that is not a job reads as "no longer awaiting inputs", as before.
+        job: (id) => this.get(id).catch((e) => { if (e?.code === "invalid_response") return null; throw e; }),
       },
       key, mode, manifest, source: relay.sourceOf(ups), ranked, guard: new relay.Guard(list), lookup: this.relayLookup ?? undefined, onNote: note,
     });
@@ -1344,6 +1347,11 @@ export class Client {
     if (!(parallel >= 1)) throw new RangeError("parallel must be at least 1");
     if (runOptions.idempotencyKey != null && items.length > 1) {
       throw new RangeError("idempotencyKey names one job: give each item its own in its object");
+    }
+    // Every key is checked before any item is submitted.
+    if (runOptions.idempotencyKey != null) checkIdempotencyKey(runOptions.idempotencyKey);
+    for (const item of items) {
+      if (item && typeof item === "object" && !Array.isArray(item) && item.idempotencyKey != null) checkIdempotencyKey(item.idempotencyKey);
     }
     signal?.throwIfAborted();
     const limit = maxCostUsd == null ? undefined : Math.round(maxCostUsd * 1e6);
@@ -2471,11 +2479,14 @@ export function newIdempotencyKey() {
 
 /**
  * `key` if it is 1 to 128 characters of A-Z a-z 0-9 _ . : -, else RangeError. Keys
- * starting with `pgr-setup:` are the SDK's own (setup jobs), and refused too.
+ * starting with `pgr-setup:` are the SDK's own (setup jobs), and refused too, as are keys
+ * ending in `:cpu`: the server answers a key with no record of its own with the job stored
+ * under its CPU fallback key (`key:cpu`), so `a:cpu` and `a` would share one job.
  */
 export function checkIdempotencyKey(key) {
   if (typeof key !== "string" || !KEY_RE.test(key)) throw new RangeError("idempotencyKey must be 1 to 128 characters of A-Z a-z 0-9 _ . : -");
   if (key.startsWith(SETUP_KEY_PREFIX)) throw new RangeError(`idempotencyKey may not start with ${SETUP_KEY_PREFIX} (the SDK's keys for setup jobs)`);
+  if (key.endsWith(CPU_KEY_SUFFIX)) throw new RangeError(`idempotencyKey may not end with ${CPU_KEY_SUFFIX} (the server's CPU fallback keys)`);
   return key;
 }
 
@@ -2549,7 +2560,7 @@ const isPlainObject = (d) => d !== null && typeof d === "object" && !Array.isArr
 
 /** PogoroError code `invalid_response`: a 2xx answer that is not what the request returns. */
 function invalidResponse(status, what, want) {
-  return new PogoroError(status, "invalid_response", `${what} answered ${status} with no ${want}`);
+  return new PogoroError(status, "invalid_response", `${what} answered ${status}, not ${want}`);
 }
 
 /** A job read that is a job: an object with a status. */

@@ -30,9 +30,16 @@
   (The lookup may start one setup job for the package set, left running.)
 - **Keys starting with `pgr-setup:`** are the SDK's own, for setup jobs:
   `idempotencyKey` values with that prefix throw `RangeError`.
+- **Keys ending in `:cpu`** throw `RangeError` too (see Security).
 
 ### Security
 
+- An `idempotencyKey` ending in `:cpu` throws `RangeError` in `run`, `submit`,
+  `invoke`, `runMany` and `runEach`. The server answers a key with no record of
+  its own with the job stored under its CPU fallback key (`key:cpu`), without
+  comparing bodies. So in `runMany([{ ..., idempotencyKey: "a:cpu" }, { ...,
+  idempotencyKey: "a" }])` the second item was given the first item's job and
+  output. `runMany` now checks every item's key before it submits any.
 - Storage errors no longer carry the storage service's answer, which can echo
   the presigned URL with its signature. A failed `raw`, `downloadArtifact`,
   `saveArtifact` or single-PUT `uploadArtifact` throws `PogoroError` with code

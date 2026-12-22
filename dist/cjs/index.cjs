@@ -2905,6 +2905,7 @@ var MULTIPART_MAX_PART_BYTES = 64 << 20;
 var MULTIPART_PUT_ATTEMPTS = 3;
 var MULTIPART_PUT_MIN_TIMEOUT_S = 600;
 var SETUP_KEY_PREFIX = "pgr-setup:";
+var CPU_KEY_SUFFIX = ":cpu";
 var SETUP_KEY_TRIES = 3;
 var CANCEL_GRACE_S = 2;
 var FIRST_READ_S = 1;
@@ -3575,7 +3576,11 @@ var Client = class {
       api: {
         ticket: async (id, req) => (await this.exchange("POST", `/jobs/${encodeURIComponent(id)}/relay-ticket`, req, void 0, { timeout: RELAY_TICKET_TIMEOUT_S })).data,
         report: (id, req) => this.request("POST", `/jobs/${encodeURIComponent(id)}/transfer`, req),
-        job: (id) => this.get(id)
+        // A status answer that is not a job reads as "no longer awaiting inputs", as before.
+        job: (id) => this.get(id).catch((e) => {
+          if (e?.code === "invalid_response") return null;
+          throw e;
+        })
       },
       key,
       mode,
@@ -4086,6 +4091,10 @@ ${text}
     if (!(parallel >= 1)) throw new RangeError("parallel must be at least 1");
     if (runOptions.idempotencyKey != null && items.length > 1) {
       throw new RangeError("idempotencyKey names one job: give each item its own in its object");
+    }
+    if (runOptions.idempotencyKey != null) checkIdempotencyKey(runOptions.idempotencyKey);
+    for (const item of items) {
+      if (item && typeof item === "object" && !Array.isArray(item) && item.idempotencyKey != null) checkIdempotencyKey(item.idempotencyKey);
     }
     signal?.throwIfAborted();
     const limit = maxCostUsd == null ? void 0 : Math.round(maxCostUsd * 1e6);
@@ -5080,6 +5089,7 @@ function newIdempotencyKey() {
 function checkIdempotencyKey(key) {
   if (typeof key !== "string" || !KEY_RE.test(key)) throw new RangeError("idempotencyKey must be 1 to 128 characters of A-Z a-z 0-9 _ . : -");
   if (key.startsWith(SETUP_KEY_PREFIX)) throw new RangeError(`idempotencyKey may not start with ${SETUP_KEY_PREFIX} (the SDK's keys for setup jobs)`);
+  if (key.endsWith(CPU_KEY_SUFFIX)) throw new RangeError(`idempotencyKey may not end with ${CPU_KEY_SUFFIX} (the server's CPU fallback keys)`);
   return key;
 }
 var byCodePoint3 = (a, b) => {
@@ -5125,7 +5135,7 @@ function isJobAnswer(d) {
 }
 var isPlainObject = (d) => d !== null && typeof d === "object" && !Array.isArray(d);
 function invalidResponse(status, what, want) {
-  return new PogoroError(status, "invalid_response", `${what} answered ${status} with no ${want}`);
+  return new PogoroError(status, "invalid_response", `${what} answered ${status}, not ${want}`);
 }
 function isJobRead(d) {
   return d !== null && typeof d === "object" && !Array.isArray(d) && typeof d.status === "string";

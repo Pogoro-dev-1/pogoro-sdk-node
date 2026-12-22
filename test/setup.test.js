@@ -492,7 +492,8 @@ test("a 0.4.0 CPU fallback (under K:cpu) redelivered on this version replays, as
   const probe = server({ refuse });
   await probe.mk().run("python t.py", { gpuEnabled: true, idempotencyKey: "probe" });
   const cpuBody = probe.st.posts.at(-1).body;
-  const old = await f.mk().submit(cpuBody, { idempotencyKey: "K:cpu" });
+  // Sent past the SDK's key check, which now refuses a caller key ending in `:cpu`.
+  const old = (await f.mk().exchange("POST", "/jobs", cpuBody, undefined, { idempotencyKey: "K:cpu" })).data;
   const n = f.st.n;
   const b = await f.mk().run("python t.py", { gpuEnabled: true, idempotencyKey: "K" });
   assert.deepEqual([b.id, b.replayed, f.st.n], [old.id, true, n]);

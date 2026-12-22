@@ -551,7 +551,12 @@ job.replayed;  // true when this key had already made this job
 - When a GPU submit is refused and the job goes to CPUs, the CPU job is sent
   with the same key: a refused submit is not kept. If the key already ran on
   CPUs, the retry replays that job.
-- In `runMany`, give each item its own key in its object.
+- In `runMany`, give each item its own key in its object. Every item's key is
+  checked before any is submitted.
+- A key may not start with `pgr-setup:` (the SDK's setup jobs) or end with
+  `:cpu`: the server answers a key it has no record of with the job stored
+  under `key:cpu` (its CPU fallback key), so `a` would get `a:cpu`'s job. Both
+  throw `RangeError`.
 - `c.submit(body, { idempotencyKey })` sends a body from `prepare` or `plan`
   the same way.
 - A coordinator that does not support keys ignores them; there a retried

@@ -197,7 +197,7 @@ export interface SubmitOptions {
   parts?: number;
   /** @deprecated Ignored, as `parts`. */
   min_part_ram_mb?: number;
-  /** 1 to 128 of A-Z a-z 0-9 _ . : - (not starting with `pgr-setup:`); the same key and job within 24 hours return the job already made. Default: a random key. */
+  /** 1 to 128 of A-Z a-z 0-9 _ . : - (not starting with `pgr-setup:` or ending with `:cpu`); the same key and job within 24 hours return the job already made. Default: a random key. */
   idempotencyKey?: string;
   /** Checked before each submit (a setup job, the job): once it aborts, nothing more is submitted. */
   signal?: AbortSignal;
@@ -592,7 +592,10 @@ export declare const DEFAULT_KEY_SCOPES: readonly string[];
 
 /** A fresh random idempotency key (32 hex characters). */
 export function newIdempotencyKey(): string;
-/** `key` if it is 1 to 128 of A-Z a-z 0-9 _ . : - and does not start with `pgr-setup:` (the SDK's own), else RangeError. */
+/**
+ * `key` if it is 1 to 128 of A-Z a-z 0-9 _ . : -, does not start with `pgr-setup:` (the SDK's
+ * own) and does not end with `:cpu` (the server's CPU fallback keys), else RangeError.
+ */
 export function checkIdempotencyKey(key: string): string;
 /**
  * @deprecated Unused since 0.4.1: the CPU fallback after a refused GPU submit is sent under the GPU submit's own key.
