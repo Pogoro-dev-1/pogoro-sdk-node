@@ -71,6 +71,7 @@ const f2: typeof globalThis.fetch = c2.fetch;
 const sk: string = setupIdempotencyKey({ image: "python:3.12", project_id: "p1" }, 2);
 const cj: string = canonicalJson({ b: 1, a: [true, null] });
 const pre: "pgr-setup:" = SETUP_KEY_PREFIX;
+await c2.run("true", { signal: new AbortController().signal });
 // @ts-expect-error the setup key comes from the setup job's body, not a caller's key
 setupIdempotencyKey("k");
 for await (const chunk of c2.logs("j1", { signal: new AbortController().signal })) chunk.text;

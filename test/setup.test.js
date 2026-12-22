@@ -19,11 +19,11 @@ const isSetup = (b) => Boolean(b?.outputs?.some((o) => String(o.artifact).starts
  * `refuse(req)` refuses a new job (stores nothing); `lose(req)` stores the job and then
  * loses the answer. `req` is { m, p, key, body, setup }.
  */
-function server({ pre = () => null, refuse = () => null, lose = () => false, read = () => null } = {}) {
+function server({ pre = () => null, refuse = () => null, lose = () => false, read = () => null, storage = () => null, cpuAlias = false } = {}) {
   const st = { keys: new Map(), jobs: new Map(), posts: [], cancels: [], n: 0, artifacts: [] };
   const fetch = async (url, init = {}) => {
     const u = new URL(url);
-    if (u.host === "storage.example") return new Response(new Uint8Array([1]), { status: 206 });
+    if (u.host === "storage.example") return (await storage(u, init)) ?? new Response(new Uint8Array([1]), { status: 206 });
     const p = u.pathname.replace(/^\/v1/, "");
     const m = init.method ?? "GET";
     const key = new Headers(init.headers ?? {}).get("idempotency-key");
@@ -40,7 +40,9 @@ function server({ pre = () => null, refuse = () => null, lose = () => false, rea
     if (m === "GET" && /^\/artifacts\/[^/]+\/get$/.test(p)) return json(200, { url: "https://storage.example/" + p.split("/")[2] });
     if (m === "POST" && p === "/jobs") {
       st.posts.push(req);
-      let prev = st.keys.get(key);
+      // cpuAlias: as the production server does, a key with no record is answered with the
+      // job stored under `<key>:cpu` (the CPU fallback key of 0.4.0).
+      let prev = st.keys.get(key) ?? (cpuAlias ? st.keys.get(key + ":cpu") : undefined);
       const replay = Boolean(prev);
       if (prev && prev.raw !== init.body) return apiErr(422, "idempotency_key_reused", "another body");
       if (!prev) {
@@ -221,14 +223,25 @@ test("a setup job that failed, was cancelled or is gone moves to :2, then :3, th
     (e) => e instanceof PogoroError && e.code === "setup_failed" && e.message.includes(third.setupJob) && e.details.job_id === third.setupJob);
   assert.equal(f.st.posts.slice(posts).filter((p) => !p.setup).length, 0, "no GPU job waits on a dead setup job");
   assert.deepEqual(f.st.cancels, []);
-  // Queued, running and succeeded are used as they are.
-  for (const s of ["running", "succeeded"]) {
-    const g = server();
-    const a = await g.mk().run("python t.py", GPU);
-    g.st.jobs.get(a.setupJob).status = s;
-    g.st.artifacts = []; // succeeded, packages not listed yet
-    assert.equal((await g.mk().run("python u.py", GPU)).setupJob, a.setupJob);
-  }
+  // Queued and running are used as they are.
+  const g = server();
+  const a = await g.mk().run("python t.py", GPU);
+  g.st.jobs.get(a.setupJob).status = "running";
+  assert.equal((await g.mk().run("python u.py", GPU)).setupJob, a.setupJob);
+});
+
+test("a setup job that succeeded is used only while its packages are stored", async () => {
+  const f = server();
+  const a = await f.mk().run("python t.py", { ...GPU, idempotencyKey: "seed" });
+  f.finish(a.setupJob, "succeeded");
+  // Stored: no setup job at all.
+  assert.equal((await f.mk().run("python t.py", { ...GPU, idempotencyKey: "two" })).setupJob, undefined);
+  // Deleted since: the succeeded one is no use, the next key gets a new one.
+  f.st.artifacts.length = 0;
+  const b = await f.mk().run("python t.py", { ...GPU, idempotencyKey: "new" });
+  assert.notEqual(b.setupJob, a.setupJob);
+  assert.match(f.st.jobs.get(b.setupJob).key, /:2$/);
+  assert.deepEqual(f.st.cancels, []);
 });
 
 test("a setup job's status read is retried, and one that cannot be read is raised, not guessed", async () => {
@@ -342,4 +355,158 @@ test("the cross-SDK test vector: the shared fixture's setup job has the pinned k
   const { cudaLibs } = await import("../src/node.js");
   const ps = gpuSetup.packageSet(ex.image, ex.packages, cudaLibs.detect("python video.py", ex.sources, ex.packages), { knownImage: true });
   assert.equal(setupIdempotencyKey(gpuSetup.setupJob(ps, ex.setup_job.project_id)), want);
+});
+
+// -- final review --------------------------------------------------------------------------
+const realSleep = (s, signal) => new Promise((ok, fail) => {
+  const t = setTimeout(ok, Math.min(s, 0.01) * 1000);
+  signal?.addEventListener("abort", () => { clearTimeout(t); fail(signal.reason); }, { once: true });
+});
+
+/** Packages stored by an earlier setup job, and key K first sent while they were (no setup job). */
+async function storedWorld(o = {}) {
+  const f = server(o);
+  const s = await f.mk().run("python t.py", { ...GPU, idempotencyKey: "seed" });
+  f.finish(s.setupJob, "succeeded");
+  const a = await f.mk().run("python t.py", { ...GPU, idempotencyKey: "K" });
+  assert.equal(a.setupJob, undefined);
+  return { f, a };
+}
+
+test("B1: only a clear answer counts as packages not stored; a passing failure is retried, then thrown", async () => {
+  const notStored = [
+    ["artifact URL 404", (u) => null, (p) => /\/artifacts\/[^/]+\/get$/.test(p) && apiErr(404, "not_found")],
+    ["storage 404", () => new Response("", { status: 404 })],
+    ["S3 NoSuchKey", () => new Response("<Error><Code>NoSuchKey</Code></Error>", { status: 403, headers: { "content-type": "application/xml" } })],
+  ];
+  for (const [label, storage, api] of notStored) {
+    const { f, a } = await storedWorld();
+    const c = f.mk({ fetch: async (u, i) => (api?.(new URL(u).pathname)) || (new URL(u).host === "storage.example" && storage?.()) || f.fetch(u, i) });
+    // Not stored: a setup job is looked up, and the body that waits for it replays nothing,
+    // so the body without it is sent again (S1), which replays the first job.
+    const b = await c.run("python t.py", { ...GPU, idempotencyKey: "K" });
+    assert.deepEqual([b.id, b.replayed], [a.id, true], label);
+  }
+  // 416 is an empty file, which is stored.
+  {
+    const { f, a } = await storedWorld({ storage: () => new Response("", { status: 416 }) });
+    assert.equal((await f.mk().run("python t.py", { ...GPU, idempotencyKey: "K" })).id, a.id);
+    assert.equal(f.st.posts.filter((p) => p.setup).length, 1);
+  }
+  const passing = [
+    ["storage 503", () => new Response("busy", { status: 503 }), 503],
+    ["storage 429", () => new Response("slow", { status: 429 }), 429],
+    ["storage connection", () => { throw new TypeError("fetch failed"); }, 0],
+    ["storage 403", () => new Response("denied", { status: 403 }), 403],
+  ];
+  for (const [label, fail, status] of passing) {
+    const { f } = await storedWorld();
+    let n = 0;
+    const c = f.mk({ maxRetries: 2, fetch: async (u, i) => (new URL(u).host === "storage.example" ? (n++, fail()) : f.fetch(u, i)) });
+    const before = f.st.posts.length;
+    await assert.rejects(c.run("python t.py", { ...GPU, idempotencyKey: "K" }), (e) => e.status === status && e.code !== "idempotency_key_reused", label);
+    assert.equal(n, status === 403 ? 1 : 3, `${label}: tries`);
+    assert.equal(f.st.posts.length, before, `${label}: nothing submitted`);
+  }
+  // Retried, then stored: the first job replays.
+  {
+    const { f, a } = await storedWorld();
+    let n = 0;
+    const c = f.mk({ maxRetries: 2, fetch: async (u, i) => (new URL(u).host === "storage.example" && n++ === 0 ? new Response("busy", { status: 503 }) : f.fetch(u, i)) });
+    assert.equal((await c.run("python t.py", { ...GPU, idempotencyKey: "K" })).id, a.id);
+  }
+});
+
+test("B3: a limit or rate limit on the resend's setup lookup is thrown, not read as no setup job", async () => {
+  for (const [code, status] of [["key_limit_reached", 429], ["rate_limited", 429]]) {
+    const f = server();
+    const a = await f.mk().run("python t.py", { ...GPU, idempotencyKey: "m1" });
+    f.finish(a.setupJob, "succeeded");
+    const c = f.mk({ fetch: async (u, i) => (isSetup(i?.body ? JSON.parse(i.body) : null) ? apiErr(status, code, "limit") : f.fetch(u, i)) });
+    await assert.rejects(c.run("python t.py", { ...GPU, idempotencyKey: "m1" }), (e) => e.status === status && e.code === code);
+  }
+});
+
+test("S1: a body sent waiting for a setup job that answers reused is sent again without it", async () => {
+  const f = server();
+  const g = server();
+  await g.mk().run("python t.py", GPU); // the packages, as another setup job stored them
+  for (const o of g.st.posts.find((p) => p.setup).body.outputs) f.st.artifacts.push({ id: "a" + o.artifact, name: o.artifact, project_id: "p1", version: "v1" });
+  const a = await f.mk().run("python t.py", { ...GPU, idempotencyKey: "K" });
+  assert.equal(a.setupJob, undefined);
+  f.st.artifacts.length = 0; // the packages are gone: this call waits for a setup job
+  const n = f.st.n;
+  const b = await f.mk().run("python t.py", { ...GPU, idempotencyKey: "K" });
+  assert.deepEqual([b.id, b.replayed, b.setupJob], [a.id, true, undefined]);
+  assert.equal(f.st.n, n + 1, "only the setup job is new; no second GPU job");
+  assert.deepEqual(f.st.cancels, []);
+});
+
+test("S2: callers sharing a lookup share its error, and an aborted caller leaves at once", async () => {
+  let tries = 0;
+  const f = server({ pre: (r) => (r.setup ? (tries++, apiErr(503, "unavailable")) : null) });
+  const c = f.mk({ maxRetries: 2 });
+  const rs = await Promise.allSettled(Array.from({ length: 10 }, () => c.run("python t.py", GPU)));
+  assert.ok(rs.every((r) => r.status === "rejected" && r.reason.status === 503));
+  assert.equal(tries, 3, "one lookup with its retries");
+  // Abort while the shared lookup is in flight.
+  let release;
+  const gate = new Promise((ok) => (release = ok));
+  const g = server({ pre: async (r) => (r.setup ? (await gate, null) : null) });
+  const d = g.mk({ sleep: realSleep });
+  const ctl = new AbortController();
+  const p1 = d.invoke("python t.py", { ...GPU, signal: ctl.signal });
+  const p2 = d.run("python t.py", { ...GPU, signal: ctl.signal });
+  const p3 = d.run("python t.py", GPU);
+  p1.catch(() => {}); p2.catch(() => {});
+  await new Promise((ok) => setTimeout(ok, 20));
+  ctl.abort(new Error("stop"));
+  const early = await Promise.race([Promise.allSettled([p1, p2]).then(() => "left"), new Promise((ok) => setTimeout(() => ok("waiting"), 100))]);
+  assert.equal(early, "left");
+  release();
+  await assert.rejects(p1, /stop/);
+  await assert.rejects(p2, /stop/);
+  assert.ok((await p3).setupJob);
+  assert.equal(g.st.posts.filter((p) => !p.setup).length, 1, "the aborted callers sent no GPU job");
+  assert.deepEqual(g.st.cancels, []);
+});
+
+test("S3: a redelivery after a CPU fallback replays it before looking up a setup job", async () => {
+  const refuse = (r) => (!r.setup && /^gpu/.test(r.body.class ?? "") ? apiErr(422, "invalid_request", "no GPU hosts are online") : null);
+  const f = server({ refuse });
+  const g = server();
+  await g.mk().run("python t.py", GPU);
+  for (const o of g.st.posts.find((p) => p.setup).body.outputs) f.st.artifacts.push({ id: "a" + o.artifact, name: o.artifact, project_id: "p1", version: "v1" });
+  const opts = { gpuEnabled: true, packages: ["requests"], idempotencyKey: "K" };
+  const a = await f.mk().run("python t.py", opts);
+  assert.match(a.fallback, /refused/);
+  const b = await f.mk().run("python t.py", opts);
+  assert.deepEqual([b.id, b.replayed], [a.id, true]);
+  assert.equal(f.st.posts.filter((p) => p.setup).length, 0, "no setup job submitted");
+});
+
+test("a 0.4.0 CPU fallback (under K:cpu) redelivered on this version replays, as the server answers K with it", async () => {
+  const refuse = (r) => (!r.setup && /^gpu/.test(r.body.class ?? "") ? apiErr(422, "invalid_request", "no GPU hosts are online") : null);
+  const f = server({ refuse, cpuAlias: true });
+  // What 0.4.0 stored: the CPU fallback under `K:cpu`. Its body is the one this version sends.
+  const probe = server({ refuse });
+  await probe.mk().run("python t.py", { gpuEnabled: true, idempotencyKey: "probe" });
+  const cpuBody = probe.st.posts.at(-1).body;
+  const old = await f.mk().submit(cpuBody, { idempotencyKey: "K:cpu" });
+  const n = f.st.n;
+  const b = await f.mk().run("python t.py", { gpuEnabled: true, idempotencyKey: "K" });
+  assert.deepEqual([b.id, b.replayed, f.st.n], [old.id, true, n]);
+});
+
+test("canonicalJson takes only what every SDK writes the same", () => {
+  for (const bad of [0.5, 1e21, -0, 2 ** 53, NaN, Infinity]) assert.throws(() => canonicalJson({ x: bad }), RangeError, String(bad));
+  for (const bad of [new Date(0), new Map(), new (class X {})()]) assert.throws(() => canonicalJson({ x: bad }), TypeError);
+  assert.throws(() => canonicalJson("\ud800"), RangeError);
+  assert.equal(canonicalJson({ x: Object.assign(Object.create(null), { b: 1 }) }), '{"x":{"b":1}}');
+  assert.equal(canonicalJson([2 ** 53 - 1, -5, 0]), "[9007199254740991,-5,0]");
+});
+
+test("package set keys sort by code point, as Python does (the shared vector is unchanged)", () => {
+  // Python: sorted(["\U0001F600pkg", "\uFF5Epkg", "apkg"]) puts U+FF5E before U+1F600 (UTF-16 order would not).
+  assert.equal(gpuSetup.packageSet("img", ["\u{1F600}pkg", "\uFF5Epkg", "apkg"], [], { knownImage: false }).key, "6c7ef2a0c4ecfc7fd537cc95");
 });

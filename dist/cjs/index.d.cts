@@ -198,8 +198,10 @@ export interface SubmitOptions {
   parts?: number;
   /** @deprecated Ignored, as `parts`. */
   min_part_ram_mb?: number;
-  /** 1 to 128 of A-Z a-z 0-9 _ . : -; the same key and job within 24 hours return the job already made. Default: a random key. */
+  /** 1 to 128 of A-Z a-z 0-9 _ . : - (not starting with `pgr-setup:`); the same key and job within 24 hours return the job already made. Default: a random key. */
   idempotencyKey?: string;
+  /** Checked before each submit (a setup job, the job): once it aborts, nothing more is submitted. */
+  signal?: AbortSignal;
   /** Local files or bytes the job reads, each at its `path`. How they get there: `transport`. */
   uploads?: Upload[];
   /**

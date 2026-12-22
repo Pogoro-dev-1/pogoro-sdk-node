@@ -1727,7 +1727,14 @@ var PACK = [
   ""
 ].join("\n");
 var UNPACK_PREFIX = "{ mkdir -p " + PKGS_DIR + " && cat " + PARTS.join(" ") + " | tar -xzf - -C " + PKGS_DIR + " && rm -f " + PARTS.join(" ") + "; } || { echo 'pogoro: the packages for this GPU job could not be unpacked' >&2; exit 1; }; for d in " + PKGS_DIR + "/lib/python3*/site-packages " + PKGS_DIR + "/lib/python3*/dist-packages " + PKGS_DIR + '/local/lib/python3*/dist-packages; do [ -d "$d" ] || continue; PYTHONPATH="$d${PYTHONPATH:+:$PYTHONPATH}"; for l in "$d"/nvidia/*/lib "$d"/tensorrt_libs; do [ -d "$l" ] && LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$l"; done; done; [ -d ' + PKGS_DIR + '/bin ] && PATH="' + PKGS_DIR + `/bin:$PATH"; c=; for l in $(printf '%s' "$LD_LIBRARY_PATH" | tr ':' ' '); do [ -e "$l/libcuda.so.1" ] && c=1; done; [ -n "$c" ] || for l in /usr/lib/wsl/lib /usr/local/nvidia/lib64 /usr/local/nvidia/lib; do if [ -e "$l/libcuda.so.1" ]; then LD_LIBRARY_PATH="$l\${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"; break; fi; done; export PYTHONPATH PATH LD_LIBRARY_PATH; `;
-var byCodePoint2 = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+var byCodePoint2 = (a, b) => {
+  const x = Array.from(a), y = Array.from(b);
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    const d = x[i].codePointAt(0) - y[i].codePointAt(0);
+    if (d) return d;
+  }
+  return x.length - y.length;
+};
 function pyJson(v) {
   if (Array.isArray(v)) return "[" + v.map(pyJson).join(", ") + "]";
   if (v && typeof v === "object") {
@@ -3365,7 +3372,7 @@ var Client = class {
    * run() after its arguments are sorted out. `signal` (invoke's, or a runMany item's)
    * is checked before each job is submitted, so an aborted call submits nothing more.
    */
-  async #runWith(command, options, { signal } = {}) {
+  async #runWith(command, options, { signal: outer } = {}) {
     let {
       resources,
       onEstimate,
@@ -3379,8 +3386,10 @@ var Client = class {
       transport,
       inputsMode,
       onTransferNote,
+      signal: own,
       ...plain
     } = options;
+    const signal = outer ?? own;
     const key = idempotencyKey != null ? checkIdempotencyKey(idempotencyKey) : newIdempotencyKey();
     const ctx = { ownKey: idempotencyKey != null, signal };
     signal?.throwIfAborted();
@@ -3667,22 +3676,34 @@ var Client = class {
    */
   async #submitOrFallBack(gpu, ctx, cpuBody, key = "") {
     key ||= newIdempotencyKey();
-    try {
-      return await this.#submitReady(gpu, key, ctx);
-    } catch (e) {
-      const reused = isKeyReused(e);
-      if (!(e instanceof PogoroError) || !(reused || gpuRefused(e))) throw e;
+    const cpuReplay = async () => {
       let body;
       try {
         body = await cpuBody();
       } catch (r) {
-        if (reused) throw e;
+        if (r instanceof PogoroError && r.code === "gpu_required") return null;
+        throw r;
+      }
+      try {
+        return await this.#submit(body, "", { key, fallback: "an earlier submit with this key ran on CPUs", signal: ctx.signal });
+      } catch (r) {
+        if (isKeyReused(r)) return null;
+        throw r;
+      }
+    };
+    try {
+      return await this.#submitReady(gpu, key, ctx, cpuReplay);
+    } catch (e) {
+      if (!(e instanceof PogoroError) || isKeyReused(e) || !gpuRefused(e)) throw e;
+      let body;
+      try {
+        body = await cpuBody();
+      } catch (r) {
         if (!(r instanceof PogoroError) || r.code !== "gpu_required") throw r;
         throw new PogoroError(0, r.code, `the GPU job was refused (${e.message}), and ${plainMessage(r)}`, r.details);
       }
-      const fallback = reused ? "an earlier submit with this key ran on CPUs" : `the GPU job was refused (${e.message})`;
       try {
-        return await this.#submit(body, "", { key, fallback, signal: ctx.signal });
+        return await this.#submit(body, "", { key, fallback: `the GPU job was refused (${e.message})`, signal: ctx.signal });
       } catch (r) {
         if (isKeyReused(r)) throw e;
         throw r;
@@ -3690,26 +3711,49 @@ var Client = class {
     }
   }
   /**
-   * Submit `[body, setup job id]` from #withPackages. When the packages were found
-   * stored (no setup job) but your own key already names a job with another body, that
-   * job is likely this one from before they were stored, when it waited for their setup
-   * job. The setup key replays that setup job's id (one that succeeded too), and the body
-   * that waits for it is sent again, which replays the job. When no setup job answers as
-   * a replay, or the body is refused as reused again, the first error is thrown.
+   * Submit `[body, setup job id]` from #withPackages. When your own key already names a
+   * job with another body (IdempotencyKeyReused), that job may be this one as an earlier
+   * call sent it, and these resends look for it, none of which can make a new job under
+   * the key (a key with a record only replays or is refused as reused):
+   * - `cpuReplay` (auto mode): the CPU fallback body, for a job that ran on CPUs.
+   * - Sent waiting for a setup job: the same body without it, for a job sent when the
+   *   packages were stored.
+   * - Sent without one (the packages are stored): the setup key replays the id of the
+   *   setup job an earlier call waited for (one that succeeded too), and the body that
+   *   waits for it is sent. The API has no lookup by key, so this submits the setup
+   *   job: if none was stored under its key, that makes one, left running (at most one
+   *   per package set in the idempotency window, since the key then names it).
+   * When none of them replays the job, the first error is thrown.
    */
-  async #submitReady(ready, key, ctx) {
+  async #submitReady(ready, key, ctx, cpuReplay = null) {
     try {
       return await this.#submit(ready[0], ready[1], { key, signal: ctx.signal });
     } catch (e) {
-      if (!isKeyReused(e) || ready[1] || !ready.retryWithSetup || !ctx.ownKey) throw e;
-      const id = await this.#findSetup(ready.setupBody, { replayOnly: true });
-      if (!id) throw e;
-      try {
-        return await this.#submit(ready.retryWithSetup(id), id, { key, signal: ctx.signal });
-      } catch (r) {
-        if (isKeyReused(r)) throw e;
-        throw r;
+      if (!isKeyReused(e)) throw e;
+      if (cpuReplay) {
+        const job = await cpuReplay();
+        if (job) return job;
       }
+      if (!ctx.ownKey) throw e;
+      if (ready[1] && ready.withoutSetup) {
+        try {
+          return await this.#submit(ready.withoutSetup(), "", { key, signal: ctx.signal });
+        } catch (r) {
+          if (!isKeyReused(r)) throw r;
+        }
+        throw e;
+      }
+      if (!ready[1] && ready.retryWithSetup) {
+        const id = await this.#findSetup(ready.setupBody, { replayOnly: true, signal: ctx.signal });
+        if (!id) throw e;
+        try {
+          return await this.#submit(ready.retryWithSetup(id), id, { key, signal: ctx.signal });
+        } catch (r) {
+          if (isKeyReused(r)) throw e;
+          throw r;
+        }
+      }
+      throw e;
     }
   }
   /**
@@ -3727,9 +3771,10 @@ var Client = class {
     let setup = "";
     if (!await this.#artifactsReady(project, ps.artifacts)) {
       signal?.throwIfAborted();
-      setup = await this.#setupFor(setupJob(ps, project));
+      setup = await this.#setupFor(setupJob(ps, project), signal);
     }
     const ready = [addPackages(body, ps, project, setup || null), setup];
+    if (setup) Object.defineProperty(ready, "withoutSetup", { value: () => addPackages(body, ps, project, null) });
     if (!setup) {
       Object.defineProperty(ready, "setupBody", { get: () => setupJob(ps, project) });
       Object.defineProperty(ready, "retryWithSetup", { value: (id) => addPackages(body, ps, project, id) });
@@ -3739,27 +3784,23 @@ var Client = class {
   // This client's setup lookups in flight, by setup key: calls that need the same
   // packages at the same time share one. An entry goes when it settles.
   #setups = /* @__PURE__ */ new Map();
-  /** The id of a setup job for the setup job body `body` (see #findSetup), shared with the calls that need it now. */
-  async #setupFor(body) {
+  /**
+   * The id of a setup job for the setup job body `body` (see #findSetup), shared with the
+   * calls that need it now: each gets the shared lookup's answer or its error. A caller
+   * whose `signal` aborts leaves at once; the lookup goes on for the others.
+   */
+  async #setupFor(body, signal) {
     const name = setupIdempotencyKey(body);
-    for (; ; ) {
-      const shared2 = this.#setups.get(name);
-      if (shared2) {
-        try {
-          return await shared2;
-        } catch {
-          if (this.#setups.get(name) === shared2) this.#setups.delete(name);
-          continue;
-        }
-      }
-      const p = this.#findSetup(body);
+    let p = this.#setups.get(name);
+    if (!p) {
+      p = this.#findSetup(body);
       this.#setups.set(name, p);
-      try {
-        return await p;
-      } finally {
+      const drop = () => {
         if (this.#setups.get(name) === p) this.#setups.delete(name);
-      }
+      };
+      p.then(drop, drop);
     }
+    return unlessAborted(p, signal);
   }
   /**
    * The id of the setup job for setup job body `body`. Its key comes from the body (see
@@ -3770,18 +3811,22 @@ var Client = class {
    * a setup job: cancelling one that a stored GPU job waits for would strand that job,
    * and its output, the package cache, is what the next call reuses.
    *
-   * `replayOnly` (the reused-key resend): only an earlier setup job's id is wanted; ""
-   * when none answers as a replay (a setup job this sends is left to run).
+   * A succeeded one is used only while its packages are still stored (they were found
+   * missing before the lookup, and may have been deleted since).
+   *
+   * `replayOnly` (the reused-key resend): only an earlier setup job's id is wanted, a
+   * succeeded one too; "" when none answers as a replay (a setup job this sends is left
+   * to run).
    */
-  async #findSetup(body, { replayOnly = false } = {}) {
+  async #findSetup(body, { replayOnly = false, signal } = {}) {
     const text = new JsonText(canonicalJson(body));
     let last = "";
     for (let n = 1; n <= SETUP_KEY_TRIES; n++) {
       let job;
       try {
-        job = await this.#submit(text, "", { key: setupIdempotencyKey(body, n) });
+        job = await this.#submit(text, "", { key: setupIdempotencyKey(body, n), signal });
       } catch (e) {
-        if (replayOnly && e instanceof PogoroError && e.status >= 400 && e.status < 500 && !isKeyReused(e)) return "";
+        if (replayOnly && isRefusal(e) && !isKeyReused(e)) return "";
         if (!isKeyReused(e)) throw e;
         continue;
       }
@@ -3789,7 +3834,11 @@ var Client = class {
         if (replayOnly) return "";
         return job.id;
       }
-      if (await this.#setupUsable(job.id)) return job.id;
+      const status = await this.#setupStatus(job.id);
+      if (status === "succeeded" && !replayOnly) {
+        const names = (body.outputs ?? []).map((o) => o.artifact);
+        if (await this.#artifactsReady(String(body.project_id), names)) return job.id;
+      } else if (status !== "dead") return job.id;
       last = job.id;
     }
     if (replayOnly) return "";
@@ -3797,21 +3846,27 @@ var Client = class {
     throw new PogoroError(0, "setup_failed", `the setup job that installs this GPU job's packages ${what}; try again later`, last ? { job_id: last } : {});
   }
   /**
-   * Whether a GPU job can wait for setup job `id`: queued, running or succeeded. Failed,
-   * cancelled, another end, or a 404 is no. The read is retried like any read; one that
-   * still fails is thrown, not guessed.
+   * Setup job `id`'s status for a GPU job to wait on it: its status (queued, running,
+   * succeeded, ...), or "dead" when it failed, was cancelled, ended otherwise or is gone
+   * (a 404). The read is retried like any read; one that still fails is thrown, not guessed.
    */
-  async #setupUsable(id) {
+  async #setupStatus(id) {
     let job;
     try {
       job = (await this.exchange("GET", `/jobs/${encodeURIComponent(id)}`, void 0, void 0, { accept: isJobRead })).data;
     } catch (e) {
-      if (e instanceof PogoroError && e.status === 404) return false;
+      if (e instanceof PogoroError && e.status === 404) return "dead";
       throw e;
     }
-    return job.status === "succeeded" || !TERMINAL_STATUSES.has(job.status);
+    return job.status === "succeeded" || !TERMINAL_STATUSES.has(job.status) ? job.status : "dead";
   }
-  /** Whether every named artifact exists in the project and its file was written (a job's output is listed from the moment the job starts). */
+  /**
+   * Whether every named artifact exists in the project and its file was written (a job's
+   * output is listed from the moment the job starts). Only a clear answer counts as not
+   * stored: not listed, a 404 for its URL, or a 404 (or S3's NoSuchKey) from storage; 416
+   * is an empty file, which is stored. A failure that may pass (a 5xx, a 429, no answer, a
+   * timeout) is tried again like a read, then thrown, as is any other answer.
+   */
   async #artifactsReady(projectId, names) {
     const found = /* @__PURE__ */ new Map();
     for (const a of (await this.request("GET", "/artifacts"))?.artifacts ?? []) {
@@ -3819,16 +3874,33 @@ var Client = class {
     }
     if (!names.every((n) => found.has(n))) return false;
     for (const n of names) {
-      try {
-        const { url: url2 } = await this.request("GET", `/artifacts/${encodeURIComponent(found.get(n))}/get`);
-        if (!url2) return false;
-        await this.raw(url2, { method: "GET", headers: { Range: "bytes=0-0" } });
-      } catch (e) {
-        if (!(e instanceof PogoroError)) return false;
-        if (e.status !== 416) return false;
-      }
+      if (!await this.#artifactStored(found.get(n))) return false;
     }
     return true;
+  }
+  async #artifactStored(id) {
+    for (let attempt = 0; ; attempt++) {
+      let url2;
+      try {
+        url2 = (await this.request("GET", `/artifacts/${encodeURIComponent(id)}/get`))?.url;
+      } catch (e) {
+        if (e instanceof PogoroError && e.status === 404) return false;
+        throw e;
+      }
+      if (typeof url2 !== "string" || !url2) throw new PogoroError(0, "decode", `artifact ${id}: the server gave no URL for it`);
+      try {
+        await this.raw(url2, { method: "GET", headers: { Range: "bytes=0-0" } });
+        return true;
+      } catch (e) {
+        if (!(e instanceof PogoroError)) throw e;
+        if (e.status === 416) return true;
+        if (e.status === 404 || e.status === 403 && e.details?.storage_code === "NoSuchKey") return false;
+        const passing = e.status === 429 || e.status >= 500 || e.status === 0 && ["connection", "timeout"].includes(e.code);
+        if (!passing || attempt >= this.maxRetries) throw e;
+      }
+      const delay = Math.min(this.retryMax, this.retryBase * 2 ** attempt);
+      await this.sleep(delay * (0.5 + Math.random() * 0.5));
+    }
   }
   /** A failed GPU job whose setup job failed: the setup job's output first, since that is where the reason is. */
   async #setupOutput(job, result) {
@@ -5010,18 +5082,25 @@ var byCodePoint3 = (a, b) => {
   return x.length - y.length;
 };
 function canonicalJson(value) {
-  if (value === null || typeof value === "boolean" || typeof value === "string") return JSON.stringify(value);
+  if (value === null || typeof value === "boolean") return JSON.stringify(value);
+  if (typeof value === "string") {
+    if (LONE_SURROGATE.test(value)) throw new RangeError("canonical JSON takes no string with an unpaired surrogate");
+    return JSON.stringify(value);
+  }
   if (typeof value === "number") {
-    if (!Number.isFinite(value)) throw new RangeError("canonical JSON has no NaN or Infinity");
+    if (!Number.isSafeInteger(value) || Object.is(value, -0)) throw new RangeError(`canonical JSON takes whole numbers up to 2^53 only (got ${Object.is(value, -0) ? "-0" : value})`);
     return JSON.stringify(value);
   }
   if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
   if (typeof value === "object") {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) throw new TypeError("canonical JSON takes plain objects only");
     const keys = Object.keys(value).filter((k) => value[k] !== void 0).sort(byCodePoint3);
-    return "{" + keys.map((k) => JSON.stringify(k) + ":" + canonicalJson(value[k])).join(",") + "}";
+    return "{" + keys.map((k) => canonicalJson(k) + ":" + canonicalJson(value[k])).join(",") + "}";
   }
   throw new TypeError(`canonical JSON cannot hold a ${typeof value}`);
 }
+var LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 function setupIdempotencyKey(setupBody, attempt = 1) {
   if (!setupBody || typeof setupBody !== "object" || Array.isArray(setupBody)) throw new TypeError("setupIdempotencyKey takes a setup job body");
   const n = Number(attempt);
@@ -5040,6 +5119,9 @@ function isJobRead(d) {
 }
 function cancelUntil(deadline) {
   return Math.max(deadline, performance.now() / 1e3 + CANCEL_GRACE_S);
+}
+function isRefusal(e) {
+  return e instanceof PogoroError && e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429 && !NO_RETRY_CODES.has(e.code);
 }
 function isKeyReused(e) {
   return e instanceof IdempotencyKeyReused || e instanceof PogoroError && e.code === "idempotency_key_reused";

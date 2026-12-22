@@ -83,7 +83,16 @@ export const UNPACK_PREFIX =
   "if [ -e \"$l/libcuda.so.1\" ]; then LD_LIBRARY_PATH=\"$l${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"; break; fi; done; " +
   "export PYTHONPATH PATH LD_LIBRARY_PATH; ";
 
-const byCodePoint = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+// Code point order (as Python and Rust sort strings), not UTF-16 unit order: they differ
+// only between a character above U+FFFF and one from U+E000 to U+FFFF.
+const byCodePoint = (a, b) => {
+  const x = Array.from(a), y = Array.from(b);
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    const d = x[i].codePointAt(0) - y[i].codePointAt(0);
+    if (d) return d;
+  }
+  return x.length - y.length;
+};
 
 // JSON the way Python's json.dumps writes it (", " and ": ", ASCII only), so the
 // key is the same in every SDK.
