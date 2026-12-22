@@ -403,15 +403,19 @@ your project that later GPU jobs with the same packages reuse.
 - A setup job that answers as a replay is checked first. Queued, running or
   succeeded (with its packages still stored) is used. If it failed, was cancelled or is gone, the next key is
   tried (`:2`, then `:3`); after that the call throws `PogoroError` with code
-  `setup_failed`, naming the last setup job (`details.job_id`). A status read
-  that keeps failing is thrown, not guessed.
+  `setup_failed`, naming the last setup job (`details.job_id`); its message
+  says when that job succeeded but its packages are gone. A status read
+  that keeps failing is thrown, not guessed. A `/get` answer with no URL for a
+  package artifact is retried like a failed read, then thrown (code `decode`).
 - A retry with your own `idempotencyKey` replays the first job, however the
   packages stood each time. The SDK sends the body as it is now; if the key
   answers `IdempotencyKeyReused`, it tries, in order, the bodies an earlier
   call may have sent, none of which can start a second job under the key:
   - in auto mode, the CPU fallback body (the first call ran on CPUs);
   - when this body waits for a setup job, the same body without it (the
-    packages were stored when the first call ran);
+    packages were stored when the first call ran), then the body that waits
+    for each setup job the lookup passed over because its packages are gone
+    since (the first call waited for it);
   - when it does not, the body that waits for the setup job of these packages
     (the first call ran before they were stored, one that has since succeeded
     included). The API has no lookup by key, so finding that setup job means
@@ -605,7 +609,9 @@ pass it by one read's worth before it is cancelled; it throws `BudgetExceeded`.
 - A wait ends near its `timeout`: each read gets at most the time left (the
   first read is always made, and given at least a second), and the cancel
   after a timeout gets the time left or 2 seconds, whichever is longer. `invoke` checks its `signal` before each submit, so an early abort
-  submits nothing.
+  submits nothing. A setup lookup is shared by the calls that need the same
+  packages: one that is already under way when a call aborts goes on for the
+  others, and may still submit its setup job.
 - A failed status read never cancels a job. A dropped connection, a timeout, an
   answer that cannot be read, a 429 or a 5xx is retried at the next poll, with
   backoff, until the wait's `timeout`. Any other failed read (401, 403, 404) is

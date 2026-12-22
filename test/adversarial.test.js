@@ -607,11 +607,11 @@ test("get, list and logs throw invalid_response for a 2xx that is not the answer
     await assert.rejects(c.get("j1"), bad(200), JSON.stringify(a));
     assert.equal(reads, 1, "not retried");
   }
-  for (const a of [{}, [], null, { jobs: {} }, { jobs: [null] }, { jobs: [{ status: "queued" }] }]) {
+  for (const a of [[], null, "x", { jobs: {} }, { jobs: "" }, { jobs: [null] }, { jobs: [{ status: "queued" }] }]) {
     answer = a;
     await assert.rejects(c.list(), bad(200), JSON.stringify(a));
   }
-  for (const a of [{}, [], null, { chunks: {} }, { chunks: [null] }, { chunks: [{ seq: 1 }] }]) {
+  for (const a of [[], null, "x", { chunks: {} }, { chunks: 0 }, { chunks: [null] }, { chunks: [{ seq: 1 }] }]) {
     answer = a;
     await assert.rejects(c.output("j1"), bad(200), JSON.stringify(a));
   }
@@ -620,10 +620,15 @@ test("get, list and logs throw invalid_response for a 2xx that is not the answer
   assert.equal((await c.get("j1")).id, "j1");
   answer = { jobs: [{ id: "j1", status: "queued" }] };
   assert.deepEqual((await c.list()).map((j) => j.id), ["j1"]);
-  answer = { jobs: [] };
-  assert.deepEqual(await c.list(), []);
-  answer = { chunks: [], next_seq: 0 };
-  assert.equal(await c.output("j1"), "");
+  // An empty list or page may come as null or not at all (a Go nil slice).
+  for (const a of [{ jobs: [] }, { jobs: null }, {}]) {
+    answer = a;
+    assert.deepEqual(await c.list(), [], JSON.stringify(a));
+  }
+  for (const a of [{ chunks: [], next_seq: 0 }, { chunks: null, next_seq: 4 }, {}]) {
+    answer = a;
+    assert.equal(await c.output("j1"), "", JSON.stringify(a));
+  }
   // wait still polls through a read that is not a job.
   answer = "wait";
   reads = 0;
@@ -669,4 +674,23 @@ test("a key ending in :cpu is refused everywhere: the server would give `a` the 
   // Keys that only contain :cpu are fine.
   const ok = await c.runMany([{ command: "echo zero", idempotencyKey: "a:cpu:1" }, { command: "echo one", idempotencyKey: "a:cpux" }]);
   assert.deepEqual(ok.map((r) => r.job.id), ["j2", "j3"]);
+});
+
+test("a split job's logs: the server's last page has \"chunks\": null, and the text is kept", async () => {
+  const pages = (after) => (after === 0
+    ? { chunks: [{ seq: 1, text: "[part 0] hi\n" }, { seq: 2, text: "[part 1] yo\n" }], next_seq: 2, status: "succeeded" }
+    : { chunks: null, next_seq: after, status: "succeeded" });
+  const fetch = async (url) => {
+    const u = new URL(url);
+    if (u.pathname.endsWith("/logs")) return json(200, pages(Number(u.searchParams.get("after_seq") ?? 0)));
+    if (u.pathname.endsWith("/cancel")) return json(202, {});
+    return json(200, { id: "j1", status: "succeeded", exit_code: 0 });
+  };
+  const c = new Client({ ...OPTS, fetch, sleep: async () => {} });
+  assert.equal(await c.output("j1"), "[part 0] hi\n[part 1] yo\n");
+  const seen = [];
+  for await (const ch of c.logs("j1")) seen.push(ch.seq);
+  assert.deepEqual(seen, [1, 2]);
+  const r = await c.follow("j1", { timeout: 5 });
+  assert.equal(r.output, "[part 0] hi\n[part 1] yo\n");
 });

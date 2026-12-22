@@ -244,6 +244,33 @@ test("a setup job that succeeded is used only while its packages are stored", as
   assert.deepEqual(f.st.cancels, []);
 });
 
+test("a redelivery after the packages were deleted replays the job that waited for the passed-over setup job", async () => {
+  const f = server();
+  // A waited for setup job j1, which succeeded and stored the packages; they are deleted since.
+  const a = await f.mk().run("python t.py", { ...GPU, idempotencyKey: "msg-1" });
+  f.finish(a.setupJob, "succeeded");
+  f.st.artifacts.length = 0;
+  const mains = () => [...f.st.jobs.values()].filter((j) => !j.setup).length;
+  const before = mains();
+  // The redelivery passes j1 over (its packages are gone) and starts one under :2; its own
+  // body names the new one, so it is answered reused, then without a setup job (reused),
+  // then with j1: A's job.
+  const b = await f.mk().run("python t.py", { ...GPU, idempotencyKey: "msg-1" });
+  assert.deepEqual([b.id, b.replayed, b.setupJob, mains()], [a.id, true, a.setupJob, before]);
+  // The same after :2 has also succeeded and lost its packages: j1 is still found.
+  f.finish(setupJobs(f)[1].id, "succeeded");
+  f.st.artifacts.length = 0;
+  const c = await f.mk().run("python t.py", { ...GPU, idempotencyKey: "msg-1" });
+  assert.deepEqual([c.id, c.replayed, mains()], [a.id, true, before]);
+  // Every setup key used up with packages gone: a fresh call says so.
+  f.finish(setupJobs(f)[2].id, "succeeded");
+  f.st.artifacts.length = 0;
+  await assert.rejects(f.mk().run("python t.py", { ...GPU, idempotencyKey: "msg-2" }),
+    (e) => e.code === "setup_failed" && /packages they stored are gone/.test(e.message) && e.details.job_id === setupJobs(f)[2].id);
+  assert.deepEqual(f.st.cancels, []);
+});
+const setupJobs = (f) => f.setups().sort((x, y) => Number(x.id.slice(1)) - Number(y.id.slice(1)));
+
 test("a setup job's status read is retried, and one that cannot be read is raised, not guessed", async () => {
   let fails = 1;
   const flaky = (r, st) => (st.jobs.get(r.p.split("/")[2])?.setup && fails-- > 0 ? apiErr(503, "unavailable") : null);
@@ -510,4 +537,17 @@ test("canonicalJson takes only what every SDK writes the same", () => {
 test("package set keys sort by code point, as Python does (the shared vector is unchanged)", () => {
   // Python: sorted(["\U0001F600pkg", "\uFF5Epkg", "apkg"]) puts U+FF5E before U+1F600 (UTF-16 order would not).
   assert.equal(gpuSetup.packageSet("img", ["\u{1F600}pkg", "\uFF5Epkg", "apkg"], [], { knownImage: false }).key, "6c7ef2a0c4ecfc7fd537cc95");
+});
+
+test("a /get answer with no URL is retried like a failed read, then thrown as decode", async () => {
+  let noUrl = 1;
+  const pre = (r) => (r.m === "GET" && /\/get$/.test(r.p) && noUrl-- > 0 ? json(200, {}) : null);
+  const f = server({ pre });
+  const seed = await f.mk().run("python t.py", { ...GPU, idempotencyKey: "seed" });
+  f.finish(seed.setupJob, "succeeded");
+  // Stored, read on the second try: no setup job.
+  const a = await f.mk({ maxRetries: 2 }).run("python t.py", { ...GPU, idempotencyKey: "a" });
+  assert.equal(a.setupJob, undefined);
+  noUrl = Infinity;
+  await assert.rejects(f.mk({ maxRetries: 1 }).run("python t.py", { ...GPU, idempotencyKey: "b" }), (e) => e instanceof PogoroError && e.code === "decode");
 });

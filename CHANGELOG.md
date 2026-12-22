@@ -31,6 +31,12 @@
 - **Keys starting with `pgr-setup:`** are the SDK's own, for setup jobs:
   `idempotencyKey` values with that prefix throw `RangeError`.
 - **Keys ending in `:cpu`** throw `RangeError` too (see Security).
+- **`signal` is no longer sent.** 0.4.0 put `run` and `runFile`'s `signal`
+  into the job body as `"signal":{}`; 0.4.1 does not. So a call with `signal`
+  and your own `idempotencyKey` that ran on 0.4.0 and is delivered again on
+  0.4.1 sends other bytes, and gets `IdempotencyKeyReused`. The first job
+  stands. (`prepare` and `plan` still copy a `signal` you pass them into the
+  body, as 0.4.0 did, so their bodies keep their 0.4.0 bytes.)
 
 ### Security
 
@@ -103,22 +109,26 @@
   - A replayed setup job is checked first. Queued, running or succeeded is used
     (succeeded only while its packages are still stored); one that failed, was
     cancelled or is gone moves to the next key (`:2`, then `:3`), and then the
-    call throws `setup_failed`, naming the last setup job. A status read that
-    keeps failing is thrown, not guessed.
+    call throws `setup_failed`, naming the last setup job (and saying so when
+    it succeeded but its packages are gone). A status read that keeps failing
+    is thrown, not guessed.
   - Calls on one client that share a lookup share its answer or its error; one
     whose `signal` aborts leaves at once while the lookup goes on for the
-    others. `run` takes `signal` too, checked before each submit.
+    others, and may still submit its setup job. `run` takes `signal` too,
+    checked before each submit.
   - Whether the packages are stored is decided only on a clear answer (not
     listed, a 404 for the artifact's URL, a storage 404 or S3 `NoSuchKey`; 416
-    is an empty file, which is stored). A 5xx, a 429, no answer or a timeout is
-    retried like a read and then thrown. It used to count as "not stored", so a
+    is an empty file, which is stored). A 5xx, a 429, no answer, a timeout or
+    a `/get` answer with no URL is retried like a read and then thrown. It used to count as "not stored", so a
     retry sent a different body and got `IdempotencyKeyReused`.
   - A retry with your own `idempotencyKey` whose body differs from the first
     call's because the packages were stored in between (either way) answers
     `IdempotencyKeyReused`. The SDK then tries the bodies the first call may
     have sent, none of which can start a second job under the key: in auto
     mode the CPU fallback body first; then, for a body that waits for a setup
-    job, the same body without it; for one that does not, the body that waits
+    job, the same body without it, then the body that waits for each setup job
+    the lookup passed over because its packages were deleted since (the first
+    call waited for it); for one that does not, the body that waits
     for the setup job of these packages, found by its key (one that succeeded
     too). The API has no lookup by key, so finding that setup job means
     submitting it: if none was stored under its key, the submit starts one and
@@ -136,7 +146,9 @@
 - `get`, `list` and `logs` (and `output`) throw `PogoroError` with code
   `invalid_response`, carrying the answer's status, for a 2xx that is not what
   they return: `get` a job (an object with a string `id`), `list` a `jobs` array
-  of jobs, `logs` a `chunks` array of `{ text }` chunks. Before, `get` returned
+  of jobs, `logs` a `chunks` array of `{ text }` chunks (`null` or none is an
+  empty list or page, as the server sends for a split job's last log page).
+  Before, `get` returned
   the bad answer as it was and `list`/`logs` read it as empty. `wait` still polls
   through such a read, and `follow` still treats a bad log page as best effort.
 - `runMany`: a job whose submit answered after an error stopped the batch is

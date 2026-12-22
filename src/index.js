@@ -983,10 +983,20 @@ export class Client {
         } catch (r) {
           if (!isKeyReused(r)) throw r;
         }
+        // An earlier call may have waited for a setup job this lookup passed over (it
+        // succeeded, but its packages are gone since). The key has a record, so a resend
+        // only replays: it cannot make a job.
+        for (const id of ready.skippedSetups ?? []) {
+          try {
+            return await this.#submit(ready.retryWithSetup(id), id, { key, signal: ctx.signal });
+          } catch (r) {
+            if (!(r instanceof PogoroError && r.status === 422)) throw r;
+          }
+        }
         throw e;
       }
       if (!ready[1] && ready.retryWithSetup) {
-        const id = await this.#findSetup(ready.setupBody, { replayOnly: true, signal: ctx.signal });
+        const { id } = await this.#findSetup(ready.setupBody, { replayOnly: true, signal: ctx.signal });
         if (!id) throw e;
         try {
           return await this.#submit(ready.retryWithSetup(id), id, { key, signal: ctx.signal });
@@ -1011,18 +1021,20 @@ export class Client {
       throw new RangeError(`the cuda runtime has no Python, so it cannot take packages (${ps.packages.join(", ")}); use runtime "pytorch" or your own image`);
     }
     const project = String(body.project_id || (await this.defaultProjectId()));
-    let setup = "";
+    let setup = "", skipped = [];
     if (!(await this.#artifactsReady(project, ps.artifacts))) {
       signal?.throwIfAborted(); // an aborted call submits no setup job either
-      setup = await this.#setupFor(gpuSetup.setupJob(ps, project), signal);
+      ({ id: setup, skipped } = await this.#setupFor(gpuSetup.setupJob(ps, project), signal));
     }
     const ready = [gpuSetup.addPackages(body, ps, project, setup || null), setup];
-    // For #submitReady: the same job as an earlier call may have sent it.
-    if (setup) Object.defineProperty(ready, "withoutSetup", { value: () => gpuSetup.addPackages(body, ps, project, null) });
-    if (!setup) {
-      // For #submitReady: the same job as it was sent when it waited for a setup job.
+    // For #submitReady: the same job as an earlier call may have sent it, waiting for
+    // another setup job or for none.
+    Object.defineProperty(ready, "retryWithSetup", { value: (id) => gpuSetup.addPackages(body, ps, project, id) });
+    if (setup) {
+      Object.defineProperty(ready, "withoutSetup", { value: () => gpuSetup.addPackages(body, ps, project, null) });
+      Object.defineProperty(ready, "skippedSetups", { value: skipped });
+    } else {
       Object.defineProperty(ready, "setupBody", { get: () => gpuSetup.setupJob(ps, project) });
-      Object.defineProperty(ready, "retryWithSetup", { value: (id) => gpuSetup.addPackages(body, ps, project, id) });
     }
     return ready;
   }
@@ -1032,9 +1044,10 @@ export class Client {
   #setups = new Map();
 
   /**
-   * The id of a setup job for the setup job body `body` (see #findSetup), shared with the
-   * calls that need it now: each gets the shared lookup's answer or its error. A caller
-   * whose `signal` aborts leaves at once; the lookup goes on for the others.
+   * `{ id, skipped }` of a setup job for the setup job body `body` (see #findSetup),
+   * shared with the calls that need it now: each gets the shared lookup's answer or its
+   * error. A caller whose `signal` aborts leaves at once; the lookup goes on for the
+   * others, and may still submit its setup job.
    */
   async #setupFor(body, signal) {
     const name = setupIdempotencyKey(body);
@@ -1051,7 +1064,7 @@ export class Client {
   }
 
   /**
-   * The id of the setup job for setup job body `body`. Its key comes from the body (see
+   * The setup job for setup job body `body`. Its key comes from the body (see
    * setupIdempotencyKey), so every call, process and retry with the same packages in
    * the same project replays one setup job. A replay is checked: queued, running or
    * succeeded is used; failed, cancelled or gone moves on to the next key (`:2`, then
@@ -1065,11 +1078,16 @@ export class Client {
    * `replayOnly` (the reused-key resend): only an earlier setup job's id is wanted, a
    * succeeded one too; "" when none answers as a replay (a setup job this sends is left
    * to run).
+   *
+   * Returns `{ id, skipped }`: `skipped` lists the replayed setup jobs passed over because
+   * their packages are gone, which an earlier call's GPU job may have waited for.
    */
   async #findSetup(body, { replayOnly = false, signal } = {}) {
     // The bytes sent are the canonical JSON the key is made from, the same in every SDK.
     const text = new JsonText(canonicalJson(body));
-    let last = "";
+    let last = "", gone = false;
+    const skipped = []; // replayed, succeeded, packages gone: an earlier call may wait for one
+    const none = { id: "", skipped };
     for (let n = 1; n <= SETUP_KEY_TRIES; n++) {
       let job;
       try {
@@ -1077,24 +1095,25 @@ export class Client {
       } catch (e) {
         // A refusal stored nothing: for the resend, there was no setup job under this key.
         // A limit or a timeout (408, 429) says nothing about that, and is thrown.
-        if (replayOnly && isRefusal(e) && !isKeyReused(e)) return "";
+        if (replayOnly && isRefusal(e) && !isKeyReused(e)) return none;
         if (!isKeyReused(e)) throw e;
         continue; // another body holds this key (none this SDK sends): the next key
       }
-      if (!job.replayed) {
-        if (replayOnly) return "";
-        return job.id;
-      }
+      if (!job.replayed) return replayOnly ? none : { id: job.id, skipped };
       const status = await this.#setupStatus(job.id);
-      if (status === "succeeded" && !replayOnly) {
+      gone = status === "succeeded";
+      if (gone && !replayOnly) {
         const names = (body.outputs ?? []).map((o) => o.artifact);
-        if (await this.#artifactsReady(String(body.project_id), names)) return job.id;
-      } else if (status !== "dead") return job.id;
+        if (await this.#artifactsReady(String(body.project_id), names)) return { id: job.id, skipped };
+        skipped.push(job.id);
+      } else if (status !== "dead") return { id: job.id, skipped };
       last = job.id;
     }
-    if (replayOnly) return "";
-    const what = last ? `ended without installing them ${SETUP_KEY_TRIES} times (the last was ${last}; its output says why)` : "could not be submitted";
-    throw new PogoroError(0, "setup_failed", `the setup job that installs this GPU job's packages ${what}; try again later`, last ? { job_id: last } : {});
+    if (replayOnly) return none;
+    const msg = !last ? "the setup job that installs this GPU job's packages could not be submitted; try again later"
+      : gone ? `the setup jobs that install this GPU job's packages succeeded, but the packages they stored are gone, under all ${SETUP_KEY_TRIES} setup keys (the last was ${last}); try again once the keys expire (24 hours)`
+      : `the setup job that installs this GPU job's packages ended without installing them ${SETUP_KEY_TRIES} times (the last was ${last}; its output says why); try again later`;
+    throw new PogoroError(0, "setup_failed", msg, last ? { job_id: last } : {});
   }
 
   /**
@@ -1136,12 +1155,13 @@ export class Client {
     for (let attempt = 0; ; attempt++) {
       let url;
       try {
-        url = (await this.request("GET", `/artifacts/${encodeURIComponent(id)}/get`))?.url;
+        // A 2xx with no URL is retried like a failed read, then thrown (code `decode`).
+        const hasUrl = (d) => isPlainObject(d) && typeof d.url === "string" && d.url !== "";
+        url = (await this.exchange("GET", `/artifacts/${encodeURIComponent(id)}/get`, undefined, undefined, { accept: hasUrl })).data.url;
       } catch (e) {
         if (e instanceof PogoroError && e.status === 404) return false;
         throw e;
       }
-      if (typeof url !== "string" || !url) throw new PogoroError(0, "decode", `artifact ${id}: the server gave no URL for it`);
       try {
         await this.raw(url, { method: "GET", headers: { Range: "bytes=0-0" } });
         return true;
@@ -1568,8 +1588,10 @@ export class Client {
   /** The newest `limit` jobs (the API has no cursor for /jobs). */
   async list({ limit = 50 } = {}) {
     const { data, status } = await this.exchange("GET", "/jobs", undefined, { limit });
-    if (!isPlainObject(data) || !Array.isArray(data.jobs) || !data.jobs.every(isJobAnswer)) throw invalidResponse(status, "GET /jobs", "a list of jobs");
-    return data.jobs;
+    // `"jobs": null` (or none) is an empty list, as a Go nil slice encodes.
+    const jobs = isPlainObject(data) ? (data.jobs ?? []) : null;
+    if (!Array.isArray(jobs) || !jobs.every(isJobAnswer)) throw invalidResponse(status, "GET /jobs", "a list of jobs");
+    return jobs;
   }
 
   /**
@@ -1642,10 +1664,11 @@ export class Client {
       signal?.throwIfAborted();
       if (until !== undefined && performance.now() / 1000 >= until) return;
       const { data: page, status } = await this.exchange("GET", `/jobs/${encodeURIComponent(jobId)}/logs`, undefined, { after_seq: afterSeq, limit, part: p }, { signal, until });
-      if (!isPlainObject(page) || !Array.isArray(page.chunks) || !page.chunks.every((c) => isPlainObject(c) && typeof c.text === "string")) {
+      // `"chunks": null` (or none) is an empty page: the server sends null for a split job's.
+      const chunks = isPlainObject(page) ? (page.chunks ?? []) : null;
+      if (!Array.isArray(chunks) || !chunks.every((c) => isPlainObject(c) && typeof c.text === "string")) {
         throw invalidResponse(status, `GET /jobs/${jobId}/logs`, "a page of log chunks");
       }
-      const chunks = page.chunks;
       if (chunks.length === 0) return;
       yield* chunks;
       const next = Math.max(Number(page.next_seq ?? 0), Number(chunks[chunks.length - 1]?.seq));
