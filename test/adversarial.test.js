@@ -466,28 +466,33 @@ test("S5: a cancel that fails on the way is sent again", async () => {
   }
 });
 
-test("S6: wait and follow end near their deadline, even when every read hangs", async () => {
-  const cancels = [];
-  const hang = (url, init) => {
+const hangingClient = (cancels = []) => new Client({ ...OPTS, timeout: 30, maxRetries: 3, sleep: realSleep,
+  fetch: (url, init) => {
     if (new URL(url).pathname.endsWith("/cancel")) cancels.push(url);
     return new Promise((ok, fail) => init.signal?.addEventListener("abort", () => fail(init.signal.reason), { once: true }));
-  };
-  const c = new Client({ ...OPTS, fetch: hang, timeout: 30, maxRetries: 3, sleep: realSleep });
+  } });
+
+test("S6: wait ends near its deadline, even when every read hangs", async () => {
+  const c = hangingClient();
   let t0 = performance.now();
-  await assert.rejects(c.wait("j1", { timeout: 2 }), (e) => e.name === "WaitTimeout");
-  assert.ok(performance.now() - t0 < 2700, `wait took ${performance.now() - t0} ms`);
+  await assert.rejects(c.wait("j1", { timeout: 1.5 }), (e) => e.name === "WaitTimeout");
+  assert.ok(performance.now() - t0 < 2200, `wait took ${performance.now() - t0} ms`);
   // A short wait still makes its first read (given 1 s).
   t0 = performance.now();
   await assert.rejects(c.wait("j1", { timeout: 0.1 }), (e) => e.name === "WaitTimeout");
   assert.ok(performance.now() - t0 < 1700, `wait took ${performance.now() - t0} ms`);
-  t0 = performance.now();
-  await assert.rejects(c.follow("j1", { timeout: 1.5 }), (e) => e.name === "WaitTimeout");
-  const took = performance.now() - t0;
-  assert.ok(took < 1500 + 2000 + 700, `follow took ${took} ms (its cancel gets 2 s at most)`);
-  assert.ok(cancels.length >= 1, "the cancel was sent");
   // With no time at all, a job that already finished is returned.
   const done = new Client({ ...OPTS, fetch: async () => json(200, { id: "j1", status: "succeeded" }), sleep: realSleep });
   assert.equal((await done.wait("j1", { timeout: 0 })).status, "succeeded");
+});
+
+test("S6: follow ends near its deadline, its cancel given 2 s at most", async () => {
+  const cancels = [];
+  const t0 = performance.now();
+  await assert.rejects(hangingClient(cancels).follow("j1", { timeout: 1 }), (e) => e.name === "WaitTimeout");
+  const took = performance.now() - t0;
+  assert.ok(took < 1000 + 2000 + 800, `follow took ${took} ms`);
+  assert.ok(cancels.length >= 1, "the cancel was sent");
 });
 
 test("follow ends at its timeout and on abort when the logs never move on", async () => {

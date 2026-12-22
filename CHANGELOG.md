@@ -20,7 +20,8 @@
   with the same packages share one setup job within the idempotency window, and
   its output (the package cache) is reused. A GPU submit that is refused after
   its setup job was sent leaves that setup job running; it may bill for up to
-  about an hour of 2-CPU time. (0.4.0 also left it running.)
+  about an hour of 2-CPU time. (0.4.0 cancelled it when the GPU was refused
+  for a GPU reason and the job fell back to CPUs; it no longer does.)
 - **A redelivered GPU job with packages may answer `IdempotencyKeyReused`
   once.** A job that 0.4.0 stored waits on a setup job 0.4.0 submitted under a
   random key. When the same message is delivered again on 0.4.1, the SDK
@@ -100,7 +101,9 @@
     `IdempotencyKeyReused`. The SDK then finds the setup job by its key (one
     that succeeded too) and sends the body that waits for it, which replays the
     first job. When no setup job answers as a replay, or that body is reused
-    too, the first error is thrown.
+    too, the first error is thrown. The API has no lookup by key, so finding
+    the setup job means submitting it: if none existed under the key, that
+    submit starts one, and it is left running.
   - The SDK never cancels a setup job (see Upgrading).
 - A 2xx answer to a submit that is not a job (empty, `null`, not an object, or
   no string `id`) is treated as no answer: the submit is sent again with the

@@ -331,3 +331,15 @@ test("the pgr-setup: prefix is the SDK's; a 128-character key works", async () =
   f.finish(job.setupJob, "succeeded");
   assert.equal((await f.mk().run("python t.py", { ...GPU, idempotencyKey: long })).id, job.id);
 });
+
+test("the cross-SDK test vector: the shared fixture's setup job has the pinned key", async () => {
+  const { readFileSync } = await import("node:fs");
+  const ex = JSON.parse(readFileSync(new URL("./shared/gpu_setup.json", import.meta.url), "utf8")).example;
+  const want = "pgr-setup:3105a0b2f810ab6cbfbd7c91f3288348b53c23ed23f3c45a1a24bac4a7a7eb9f";
+  assert.equal(setupIdempotencyKey(ex.setup_job), want);
+  assert.equal(setupIdempotencyKey(ex.setup_job, 2), want + ":2");
+  // The body this SDK builds for the fixture is that one, so it sends that key.
+  const { cudaLibs } = await import("../src/node.js");
+  const ps = gpuSetup.packageSet(ex.image, ex.packages, cudaLibs.detect("python video.py", ex.sources, ex.packages), { knownImage: true });
+  assert.equal(setupIdempotencyKey(gpuSetup.setupJob(ps, ex.setup_job.project_id)), want);
+});

@@ -407,7 +407,9 @@ your project that later GPU jobs with the same packages reuse.
   setup job finished: the SDK finds the setup job by its key and sends the
   body that waits for it. If the first job waited for a setup job the SDK
   cannot find that way (one that failed and was replaced, or one 0.4.0 made),
-  the retry gets `IdempotencyKeyReused`, and the first job stands.
+  the retry gets `IdempotencyKeyReused`, and the first job stands. The API has
+  no lookup by key, so finding the setup job means submitting it: if none
+  existed under the key, that submit starts one, and it is left running.
 - Reuse goes by artifact name: anyone who can write artifacts in your project
   can change what later GPU jobs unpack. See
   [SECURITY.md](https://github.com/Pogoro-dev-1/pogoro-sdk-node/blob/main/SECURITY.md).
