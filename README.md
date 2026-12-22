@@ -396,20 +396,40 @@ your project that later GPU jobs with the same packages reuse.
   that setup job running; it may bill for up to about an hour of 2-CPU time.
 - The key is `pgr-setup:` and the SHA-256 of the setup job's body as canonical
   JSON (sorted keys, no whitespace, UTF-8), which is also the exact body sent
-  (`setupIdempotencyKey`, `canonicalJson`). Your own keys may not start with
+  (`setupIdempotencyKey`, `canonicalJson`, which takes what setup bodies hold:
+  strings, whole numbers up to 2^53, booleans, null, arrays and plain
+  objects, and throws on anything else). Your own keys may not start with
   `pgr-setup:`.
 - A setup job that answers as a replay is checked first. Queued, running or
-  succeeded is used. If it failed, was cancelled or is gone, the next key is
+  succeeded (with its packages still stored) is used. If it failed, was cancelled or is gone, the next key is
   tried (`:2`, then `:3`); after that the call throws `PogoroError` with code
   `setup_failed`, naming the last setup job (`details.job_id`). A status read
   that keeps failing is thrown, not guessed.
-- A retry with your own `idempotencyKey` replays the first job, also after its
-  setup job finished: the SDK finds the setup job by its key and sends the
-  body that waits for it. If the first job waited for a setup job the SDK
-  cannot find that way (one that failed and was replaced, or one 0.4.0 made),
-  the retry gets `IdempotencyKeyReused`, and the first job stands. The API has
-  no lookup by key, so finding the setup job means submitting it: if none
-  existed under the key, that submit starts one, and it is left running.
+- A retry with your own `idempotencyKey` replays the first job, however the
+  packages stood each time. The SDK sends the body as it is now; if the key
+  answers `IdempotencyKeyReused`, it tries, in order, the bodies an earlier
+  call may have sent, none of which can start a second job under the key:
+  - in auto mode, the CPU fallback body (the first call ran on CPUs);
+  - when this body waits for a setup job, the same body without it (the
+    packages were stored when the first call ran);
+  - when it does not, the body that waits for the setup job of these packages
+    (the first call ran before they were stored, one that has since succeeded
+    included). The API has no lookup by key, so finding that setup job means
+    submitting it: if none was stored under its key, the submit starts one and
+    leaves it running. That is at most one setup job per package set in the
+    idempotency window, since the key then names it.
+- If none of them replays the job, the first `IdempotencyKeyReused` is thrown
+  and the first job stands. That happens when the first job waited for a setup
+  job that failed or was cancelled: that job can never run, and a retry with
+  the same key gets `IdempotencyKeyReused` each time; submit it again under a
+  new key. It also happens for a GPU job with packages that 0.4.0 stored (see
+  the CHANGELOG).
+- Whether the packages are stored is decided only on a clear answer: not
+  listed, a 404 for the artifact's URL, or a 404 (or S3's `NoSuchKey`) from
+  storage. A failure that may pass (a 5xx, a 429, no answer) is retried like
+  a read and then thrown, rather than read as "not stored". A setup job that
+  succeeded is reused only while its packages are still stored; once they are
+  gone, the next key gets a new one.
 - Reuse goes by artifact name: anyone who can write artifacts in your project
   can change what later GPU jobs unpack. See
   [SECURITY.md](https://github.com/Pogoro-dev-1/pogoro-sdk-node/blob/main/SECURITY.md).

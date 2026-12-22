@@ -5,10 +5,10 @@
 ### Upgrading from 0.4.0
 
 - **CPU fallback key.** 0.4.0 sent the CPU fallback after a refused GPU submit
-  under `<key>:cpu`; 0.4.1 sends it under `<key>`. If a message whose CPU
-  fallback ran on 0.4.0 is delivered again after you upgrade, 0.4.1 does not
-  find that job and can start a second CPU job. Let such retries finish on
-  0.4.0, or check for the earlier job (`c.list()`) before resubmitting.
+  under `<key>:cpu`; 0.4.1 sends it under `<key>`. The Pogoro server answers a
+  key that has no record with the job stored under `<key>:cpu`, so a message
+  whose CPU fallback ran on 0.4.0 and is delivered again on 0.4.1 replays that
+  job; no second CPU job starts.
 - **runMany stops differently.** An error that stops a batch no longer cancels
   the jobs that are running. runMany follows them to their end (under their own
   `timeout` and budgets) and then throws, so it can return later than in 0.4.0.
@@ -22,11 +22,12 @@
   its setup job was sent leaves that setup job running; it may bill for up to
   about an hour of 2-CPU time. (0.4.0 cancelled it when the GPU was refused
   for a GPU reason and the job fell back to CPUs; it no longer does.)
-- **A redelivered GPU job with packages may answer `IdempotencyKeyReused`
-  once.** A job that 0.4.0 stored waits on a setup job 0.4.0 submitted under a
-  random key. When the same message is delivered again on 0.4.1, the SDK
-  cannot find that setup job by its package set, so the key answers
-  `idempotency_key_reused` and that error is thrown. The first job stands.
+- **A redelivered GPU job with packages answers `IdempotencyKeyReused`.** A
+  GPU job with packages that 0.4.0 stored waits on a setup job 0.4.0 submitted
+  under a random key. The SDK cannot find that setup job by its package set,
+  so every redelivery of that message on 0.4.1 answers
+  `idempotency_key_reused`, and that error is thrown. The first job stands.
+  (The lookup may start one setup job for the package set, left running.)
 - **Keys starting with `pgr-setup:`** are the SDK's own, for setup jobs:
   `idempotencyKey` values with that prefix throw `RangeError`.
 
@@ -92,18 +93,34 @@
     retried GPU submit sends the same body and replays the first job.
   - Calls on one client that need the same packages at the same time share one
     lookup.
-  - A replayed setup job is checked first. Queued, running or succeeded is used;
-    one that failed, was cancelled or is gone moves to the next key (`:2`, then
-    `:3`), and then the call throws `setup_failed`, naming the last setup job.
-    A status read that keeps failing is thrown, not guessed.
-  - A retry with your own `idempotencyKey` after the setup job finished finds the
-    packages installed, so its body has no setup job and the key answers
-    `IdempotencyKeyReused`. The SDK then finds the setup job by its key (one
-    that succeeded too) and sends the body that waits for it, which replays the
-    first job. When no setup job answers as a replay, or that body is reused
-    too, the first error is thrown. The API has no lookup by key, so finding
-    the setup job means submitting it: if none existed under the key, that
-    submit starts one, and it is left running.
+  - A replayed setup job is checked first. Queued, running or succeeded is used
+    (succeeded only while its packages are still stored); one that failed, was
+    cancelled or is gone moves to the next key (`:2`, then `:3`), and then the
+    call throws `setup_failed`, naming the last setup job. A status read that
+    keeps failing is thrown, not guessed.
+  - Calls on one client that share a lookup share its answer or its error; one
+    whose `signal` aborts leaves at once while the lookup goes on for the
+    others. `run` takes `signal` too, checked before each submit.
+  - Whether the packages are stored is decided only on a clear answer (not
+    listed, a 404 for the artifact's URL, a storage 404 or S3 `NoSuchKey`; 416
+    is an empty file, which is stored). A 5xx, a 429, no answer or a timeout is
+    retried like a read and then thrown. It used to count as "not stored", so a
+    retry sent a different body and got `IdempotencyKeyReused`.
+  - A retry with your own `idempotencyKey` whose body differs from the first
+    call's because the packages were stored in between (either way) answers
+    `IdempotencyKeyReused`. The SDK then tries the bodies the first call may
+    have sent, none of which can start a second job under the key: in auto
+    mode the CPU fallback body first; then, for a body that waits for a setup
+    job, the same body without it; for one that does not, the body that waits
+    for the setup job of these packages, found by its key (one that succeeded
+    too). The API has no lookup by key, so finding that setup job means
+    submitting it: if none was stored under its key, the submit starts one and
+    leaves it running, at most one per package set in the idempotency window.
+    A limit or rate limit (408, 429) on that lookup is thrown as itself. When
+    none replays the job, the first error is thrown.
+  - If the setup job the first job waited for failed or was cancelled, that job
+    can never run, and every retry with the same key gets
+    `IdempotencyKeyReused`. Submit it again under a new key.
   - The SDK never cancels a setup job (see Upgrading).
 - A 2xx answer to a submit that is not a job (empty, `null`, not an object, or
   no string `id`) is treated as no answer: the submit is sent again with the
@@ -118,6 +135,9 @@
 - `invoke` and `runMany` items check `signal` before each submit (the setup job
   and the job), so an early abort submits nothing more.
 - A cancel is sent again when it gets no answer or a 5xx, like a read.
+- `gpuSetup` package sets sort their packages by code point, as Python does
+  (they sorted by UTF-16 unit; the two differ only for characters above
+  U+FFFF, so package set keys of real package names are unchanged).
 - `wait` and `follow` end near their deadline: each read gets at most the time
   left (no longer the full request timeout past it; the first read is always
   made, with at least a second), and the cancel after a timeout gets the time
@@ -143,8 +163,9 @@
   local file, checks it the same way by default, and removes a partial file.
   Both refuse a record with neither a SHA-256 digest nor a size, and
   `saveArtifact` stops as soon as more bytes arrive than the record says.
-- New exports `setupIdempotencyKey(setupBody, attempt)`, `canonicalJson`,
-  `SETUP_KEY_PREFIX`, `parseRetryAfter` and `isTransient`.
+- New exports `setupIdempotencyKey(setupBody, attempt)`, `canonicalJson`
+  (strings, whole numbers up to 2^53, booleans, null, arrays and plain objects
+  only), `SETUP_KEY_PREFIX`, `parseRetryAfter` and `isTransient`.
 - `SECURITY.md`, `CONTRIBUTING.md` and CI on Node 18, 20, 22 and 24, Bun and
   Deno.
 
