@@ -46,9 +46,17 @@ const MANIFEST_MAX_FILE_BYTES = 16 * 2 ** 30;
 const MULTIPART_MAX_PART_BYTES = 64 << 20;
 const MULTIPART_PUT_ATTEMPTS = 3;
 const MULTIPART_PUT_MIN_TIMEOUT_S = 600;
-// How many setup keys (`<key>:setup`, `:setup:2`, ...) a submit tries past replays of
-// setup jobs that can no longer finish.
-const SETUP_KEY_TRIES = 5;
+// GPU package setup jobs: their keys start with this (callers may not use it), and a
+// package set gets this many keys (`pgr-setup:<sha256>`, then `:2`, `:3`) for setup jobs
+// that ended without installing its packages.
+export const SETUP_KEY_PREFIX = "pgr-setup:";
+const SETUP_KEY_TRIES = 3;
+// A cancel after a wait ends gets the time left on the wait, and at least this long; a
+// wait's first read is made even with no time left, and given this long.
+const CANCEL_GRACE_S = 2;
+const FIRST_READ_S = 1;
+// The most of a storage error's body read, for its S3 <Code>.
+const STORAGE_ERROR_HEAD_BYTES = 4096;
 // A presigned transfer with no progress for this long is given up.
 const DEFAULT_TRANSFER_IDLE_S = 60;
 // The longest delay setTimeout takes; a longer one fires at once.
@@ -452,9 +460,12 @@ export class Client {
 
   /**
    * `{ data, headers }` of a request. One with `idempotencyKey` is retried like a GET,
-   * since a repeat cannot make a second job.
+   * since a repeat cannot make a second job; so is one marked `idempotent` (a cancel).
+   * `until` (performance.now() seconds) caps each try's timeout and stops retries at
+   * it. `accept(data)` checks a 2xx answer: one it refuses, or one that is not JSON, is
+   * treated as no answer (a decode error, retried when the request is safe).
    */
-  async exchange(method, path, body, query, { idempotencyKey = "", timeout, signal, until } = {}) {
+  async exchange(method, path, body, query, { idempotencyKey = "", timeout, signal, until, idempotent = false, accept } = {}) {
     let url = this.baseUrl + "/v1" + path;
     if (query) {
       const q = new URLSearchParams();
@@ -465,19 +476,23 @@ export class Client {
     const headers = { Authorization: "Bearer " + this.token, Accept: "application/json", "User-Agent": `pogoro-node/${VERSION}` };
     let data;
     if (body !== undefined) {
-      data = JSON.stringify(body);
+      data = body instanceof JsonText ? body.text : JSON.stringify(body);
       headers["Content-Type"] = "application/json";
     }
     if (idempotencyKey) headers[IDEMPOTENCY_HEADER] = idempotencyKey;
-    const safe = method === "GET" || Boolean(idempotencyKey);
+    const safe = method === "GET" || Boolean(idempotencyKey) || idempotent;
     const statuses = idempotencyKey ? KEYED_RETRY_STATUSES : RETRY_STATUSES;
+    let err;
     for (let attempt = 0; ; attempt++) {
       signal?.throwIfAborted();
-      let err, retryable, retryAfter = null;
+      let retryable, retryAfter = null;
+      let ms = (timeout ?? this.timeout) * 1000;
+      if (until !== undefined) ms = Math.min(ms, (until - performance.now() / 1000) * 1000);
+      if (!(ms > 0)) throw err ?? new PogoroError(0, "connection", "no time was left for the request");
       try {
         // An API answer is never a redirect: following one would send the body (and,
         // on some runtimes, the key) to another origin, or downgrade to plain http.
-        const link = linkSignals([signal], (timeout ?? this.timeout) * 1000);
+        const link = linkSignals([signal], ms);
         let resp, raw;
         try {
           resp = await this.fetch(url, { method, headers, body: data, redirect: "manual", signal: link.signal });
@@ -491,17 +506,28 @@ export class Client {
         } finally {
           link.dispose();
         }
-        if (resp.ok) return { data: raw ? JSON.parse(raw) : null, headers: resp.headers, retried: attempt > 0 };
+        if (resp.ok) {
+          const parsed = raw ? JSON.parse(raw) : null;
+          if (accept && !accept(parsed)) throw new PogoroError(0, "decode", `${method} ${path} answered ${resp.status} with no usable body`);
+          return { data: parsed, headers: resp.headers, retried: attempt > 0 };
+        }
         err = errorFrom(resp.status, raw);
         retryable = statuses.has(resp.status) && (safe || resp.status === 429) && !NO_RETRY_CODES.has(err.code);
         retryAfter = parseRetryAfter(resp.headers.get("retry-after"));
       } catch (e) {
         if (signal?.aborted) throw signal.reason;
         if (e instanceof PogoroError && e.code === "redirect_refused") throw e;
-        if (e instanceof SyntaxError) throw new PogoroError(0, "decode", e.message);
-        const conn = e instanceof PogoroError && e.code === "connection" ? e : new PogoroError(0, "connection", String(e?.message ?? e));
-        if (!safe) throw conn;
-        err = conn;
+        if (e instanceof SyntaxError || (e instanceof PogoroError && e.code === "decode")) {
+          const dec = e instanceof PogoroError ? e : new PogoroError(0, "decode", e.message);
+          // An unreadable answer to a checked request (a job submit) may hide a stored
+          // job: it is sent again, like a lost answer, when that is safe.
+          if (!accept || !safe) throw dec;
+          err = dec;
+        } else {
+          const conn = e instanceof PogoroError && e.code === "connection" ? e : new PogoroError(0, "connection", String(e?.message ?? e));
+          if (!safe) throw conn;
+          err = conn;
+        }
         retryable = true;
       }
       if (!retryable || attempt >= this.maxRetries) throw err;
@@ -581,34 +607,23 @@ export class Client {
     } else {
       options = { ...(a ?? {}) };
     }
-    return this.#runWith(command, options, null);
+    return this.#runWith(command, options);
   }
 
   /**
-   * run() after its arguments are sorted out. `held` is runMany's record for one item
-   * across its tries (null for run): the setup job it holds stays held when a try
-   * throws, and is given back by runMany when the item gives up.
+   * run() after its arguments are sorted out. `signal` (invoke's, or a runMany item's)
+   * is checked before each job is submitted, so an aborted call submits nothing more.
    */
-  async #runWith(command, options, held) {
+  async #runWith(command, options, { signal } = {}) {
     let { resources, onEstimate, sources, dataBytes, gpuEnabled, emulateGpu = false, parts, idempotencyKey,
       uploads, transport, inputsMode, onTransferNote, ...plain } = options;
     const key = idempotencyKey != null ? checkIdempotencyKey(idempotencyKey) : newIdempotencyKey();
-    const ctx = held ?? { setup: null };
-    ctx.key = key;
-    ctx.ownKey = idempotencyKey != null;
+    const ctx = { ownKey: idempotencyKey != null, signal };
+    signal?.throwIfAborted();
     const staged = await this.#stageInputs({ uploads, transport, inputsMode, onTransferNote, inputs: plain.inputs, projectId: plain.project_id });
     if (staged) Object.assign(plain, staged.fields);
     try {
-      const job = await this.#run(command, key, { resources, onEstimate, sources, dataBytes, gpuEnabled, emulateGpu, parts, plain }, ctx);
-      // The setup job is needed from now on if the job waits for it; else (a CPU
-      // fallback ran instead) it is given back, and cancelled when no one else holds it.
-      if (ctx.setup && job?.setupJob === ctx.setup.id) ctx.setup.entry.needed = true;
-      else await this.#releaseSetup(ctx);
-      ctx.setup = null;
-      return job;
-    } catch (e) {
-      if (!held) await this.#releaseSetup(ctx);
-      throw e;
+      return await this.#run(command, key, { resources, onEstimate, sources, dataBytes, gpuEnabled, emulateGpu, parts, plain }, ctx);
     } finally {
       if (staged?.fields.relay_client_key) this.#relayPlans.delete(staged.fields.relay_client_key);
     }
@@ -634,9 +649,9 @@ export class Client {
       const body = split({ ...plan.submit.body });
       if (!GPU_CLASSES.includes(body.class)) {
         if (mode === "cpu" || plan.reasons.includes("cuda_fallback")) refuseCpu(libs);
-        return this.#submit(body, "", { key });
+        return this.#submit(body, "", { key, signal: ctx.signal });
       }
-      const ready = await this.#withPackages(body, plan.submit.packages, libs, plain.image, ctx);
+      const ready = await this.#withPackages(body, plan.submit.packages, libs, plain.image, ctx.signal);
       if (mode === "auto") {
         return this.#submitOrFallBack(ready, ctx, async () => {
           refuseCpu(libs);
@@ -667,13 +682,13 @@ export class Client {
     };
     const ready = async (m) => {
       const body = await bodyFor(m);
-      if (GPU_CLASSES.includes(body.class)) return this.#withPackages(body, plain.packages, libs, plain.image, ctx);
+      if (GPU_CLASSES.includes(body.class)) return this.#withPackages(body, plain.packages, libs, plain.image, ctx.signal);
       return [body, ""];
     };
     if (mode === "auto") {
       const info = await this.jobSize();
       if (gpuPossible(info, plain)) return this.#submitOrFallBack(await ready("gpu"), ctx, () => bodyFor("cpu", info), key);
-      return this.#submit(await bodyFor("cpu", info), "", { key, fallback: "no GPU fits this job" + whyNoGpu(info) });
+      return this.#submit(await bodyFor("cpu", info), "", { key, fallback: "no GPU fits this job" + whyNoGpu(info), signal: ctx.signal });
     }
     return this.#submitReady(await ready(mode), key, ctx);
   }
@@ -694,29 +709,19 @@ export class Client {
     }
   }
 
-  async #submit(body, setupJob = "", { key = "", fallback = "" } = {}) {
+  async #submit(body, setupJob = "", { key = "", fallback = "", signal } = {}) {
     const plan = body.relay_client_key ? this.#relayPlans.get(body.relay_client_key) : undefined;
     if (plan) body = await plan.check(body);
-    let answer;
-    try {
-      answer = await this.exchange("POST", "/jobs", body, undefined, { idempotencyKey: key || newIdempotencyKey() });
-    } catch (e) {
-      // No answer, a 5xx or an unreadable one: the job may have been stored, and then it
-      // waits for its setup job. That setup job is kept from now on.
-      if (setupJob && !isRefusal(e)) for (const s of this.#setups.values()) if (s.id === setupJob) s.needed = true;
-      throw e;
-    }
-    const { data: job, headers, retried } = answer;
-    if (job && typeof job === "object") {
-      job.replayed = String(headers?.get?.(REPLAYED_HEADER) ?? "").trim().toLowerCase() === "true";
-      // A replay answering this call's own retry (the first answer was lost) is this call's job.
-      if (job.replayed && retried) Object.defineProperty(job, "ownReplay", { value: true, enumerable: false });
-      if (fallback) job.fallback = fallback;
-      if (setupJob) job.setupJob = setupJob;
-      if (plan && body.transport === "relay" && job.id) {
-        this.#relayPlans.delete(body.relay_client_key);
-        plan.start(job);
-      }
+    signal?.throwIfAborted();
+    // An answer that is not a job (empty, null, no id) is no answer: the job may have been
+    // stored, so it is sent again with the same key, and never returned.
+    const { data: job, headers } = await this.exchange("POST", "/jobs", body, undefined, { idempotencyKey: key || newIdempotencyKey(), accept: isJobAnswer });
+    job.replayed = String(headers?.get?.(REPLAYED_HEADER) ?? "").trim().toLowerCase() === "true";
+    if (fallback) job.fallback = fallback;
+    if (setupJob) job.setupJob = setupJob;
+    if (plan && body.transport === "relay") {
+      this.#relayPlans.delete(body.relay_client_key);
+      plan.start(job);
     }
     return job;
   }
@@ -901,7 +906,8 @@ export class Client {
    * free. When the key already names a job with another body (idempotency_key_reused:
    * an earlier call with this key fell back to CPUs), the CPU body is sent with it too,
    * which replays that job. If that is refused as reused as well, the GPU submit's own
-   * error is thrown. Never runs a job twice. The setup job is given back by #runWith.
+   * error is thrown. Never runs a job twice. A setup job sent for the GPU job is left
+   * to run (see #findSetup).
    */
   async #submitOrFallBack(gpu, ctx, cpuBody, key = "") {
     key ||= newIdempotencyKey();
@@ -920,7 +926,7 @@ export class Client {
       }
       const fallback = reused ? "an earlier submit with this key ran on CPUs" : `the GPU job was refused (${e.message})`;
       try {
-        return await this.#submit(body, "", { key, fallback });
+        return await this.#submit(body, "", { key, fallback, signal: ctx.signal });
       } catch (r) {
         if (isKeyReused(r)) throw e;
         throw r;
@@ -930,54 +936,44 @@ export class Client {
 
   /**
    * Submit `[body, setup job id]` from #withPackages. When the packages were found
-   * installed (no setup job) but your own key already names a job with another body,
-   * that job is likely this one from before the packages were installed, when it waited
-   * for a setup job: that setup job's key (`<key>:setup`, then `:setup:2`, ...) replays
-   * its id, and the body that waits for it is sent again, which replays the job. A setup
-   * key that replays nothing started a new setup job: it is cancelled, and the first
-   * error thrown.
+   * stored (no setup job) but your own key already names a job with another body, that
+   * job is likely this one from before they were stored, when it waited for their setup
+   * job. The setup key replays that setup job's id (one that succeeded too), and the body
+   * that waits for it is sent again, which replays the job. When no setup job answers as
+   * a replay, or the body is refused as reused again, the first error is thrown.
    */
   async #submitReady(ready, key, ctx) {
     try {
-      return await this.#submit(ready[0], ready[1], { key });
+      return await this.#submit(ready[0], ready[1], { key, signal: ctx.signal });
     } catch (e) {
-      if (!isKeyReused(e) || ready[1] || !ready.retryWithSetup || !ctx?.ownKey) throw e;
-      for (let n = 1; n <= SETUP_KEY_TRIES; n++) {
-        const setup = await this.#submit(ready.setupBody, "", { key: setupIdempotencyKey(key, n) });
-        const id = String(setup.id);
-        if (!setup.replayed || setup.ownReplay) {
-          await this.cancelQuietly(id); // no earlier call made one under this key
-          throw e;
-        }
-        try {
-          return await this.#submit(ready.retryWithSetup(id), id, { key });
-        } catch (r) {
-          if (!isKeyReused(r)) throw r;
-        }
+      if (!isKeyReused(e) || ready[1] || !ready.retryWithSetup || !ctx.ownKey) throw e;
+      const id = await this.#findSetup(ready.setupBody, { replayOnly: true });
+      if (!id) throw e;
+      try {
+        return await this.#submit(ready.retryWithSetup(id), id, { key, signal: ctx.signal });
+      } catch (r) {
+        if (isKeyReused(r)) throw e;
+        throw r;
       }
-      throw e;
     }
   }
 
   /**
    * `[body, setup job id]`: a GPU job's body with its packages ready, and the id of
-   * the setup job that installs them ("" when they were installed before, or none are
-   * needed). See gpu_setup.js. The setup job is decided once per item (`ctx`): a retry
-   * sends the same body.
+   * the setup job that installs them ("" when they were stored before, or none are
+   * needed). See gpu_setup.js.
    */
-  async #withPackages(body, packages, libs, image, ctx = { setup: null }) {
+  async #withPackages(body, packages, libs, image, signal) {
     const ps = gpuSetup.packageSet(body.image, packages, libs, { knownImage: image == null, arch: body.arch });
     if (ps === null) return [body, ""];
     if (body.image === RUNTIMES.cuda.image) {
       throw new RangeError(`the cuda runtime has no Python, so it cannot take packages (${ps.packages.join(", ")}); use runtime "pytorch" or your own image`);
     }
     const project = String(body.project_id || (await this.defaultProjectId()));
-    const slot = `${project}\0${ps.key}`;
     let setup = "";
-    if (ctx.setup?.slot === slot) setup = ctx.setup.id;
-    else {
-      await this.#releaseSetup(ctx);
-      if (!(await this.#artifactsReady(project, ps.artifacts))) setup = await this.#setupFor(slot, ps, project, ctx);
+    if (!(await this.#artifactsReady(project, ps.artifacts))) {
+      signal?.throwIfAborted(); // an aborted call submits no setup job either
+      setup = await this.#setupFor(gpuSetup.setupJob(ps, project));
     }
     const ready = [gpuSetup.addPackages(body, ps, project, setup || null), setup];
     if (!setup) {
@@ -988,99 +984,85 @@ export class Client {
     return ready;
   }
 
-  // GPU package setup jobs this client submitted, by project and package set: jobs that
-  // need the same packages share one while it runs, rather than each starting its own.
+  // This client's setup lookups in flight, by setup key: calls that need the same
+  // packages at the same time share one. An entry goes when it settles.
   #setups = new Map();
 
-  /**
-   * The id of a setup job for package set `ps`, held by `ctx`: one this client already
-   * has for it (unless it failed), else a new one, submitted under `<key>:setup` so a
-   * retry of the same submit replays it rather than starting a second.
-   */
-  async #setupFor(slot, ps, project, ctx) {
+  /** The id of a setup job for the setup job body `body` (see #findSetup), shared with the calls that need it now. */
+  async #setupFor(body) {
+    const name = setupIdempotencyKey(body);
     for (;;) {
-      let entry = this.#setups.get(slot);
-      const mine = !entry;
-      if (mine) {
-        entry = { id: "", created: false, holders: 0, needed: false };
-        entry.ready = this.#newSetup(ps, project, ctx.key || newIdempotencyKey()).then((r) => Object.assign(entry, r));
-        this.#setups.set(slot, entry);
+      const shared = this.#setups.get(name);
+      if (shared) {
+        try {
+          return await shared;
+        } catch {
+          if (this.#setups.get(name) === shared) this.#setups.delete(name);
+          continue; // that call has the error: look it up again
+        }
       }
-      // Held from the start, so another item giving it back meanwhile cannot cancel it.
-      entry.holders++;
-      const drop = () => {
-        entry.holders--;
-        if (this.#setups.get(slot) === entry) this.#setups.delete(slot);
-      };
+      const p = this.#findSetup(body);
+      this.#setups.set(name, p);
       try {
-        await entry.ready;
+        return await p;
+      } finally {
+        if (this.#setups.get(name) === p) this.#setups.delete(name);
+      }
+    }
+  }
+
+  /**
+   * The id of the setup job for setup job body `body`. Its key comes from the body (see
+   * setupIdempotencyKey), so every call, process and retry with the same packages in
+   * the same project replays one setup job. A replay is checked: queued, running or
+   * succeeded is used; failed, cancelled or gone moves on to the next key (`:2`, then
+   * `:3`), and after the last PogoroError `setup_failed` is thrown. The SDK never cancels
+   * a setup job: cancelling one that a stored GPU job waits for would strand that job,
+   * and its output, the package cache, is what the next call reuses.
+   *
+   * `replayOnly` (the reused-key resend): only an earlier setup job's id is wanted; ""
+   * when none answers as a replay (a setup job this sends is left to run).
+   */
+  async #findSetup(body, { replayOnly = false } = {}) {
+    // The bytes sent are the canonical JSON the key is made from, the same in every SDK.
+    const text = new JsonText(canonicalJson(body));
+    let last = "";
+    for (let n = 1; n <= SETUP_KEY_TRIES; n++) {
+      let job;
+      try {
+        job = await this.#submit(text, "", { key: setupIdempotencyKey(body, n) });
       } catch (e) {
-        drop();
-        if (mine) throw e;
-        continue; // its submit failed (its caller has the error): submit one now
+        // A refusal stored nothing: for the resend, there was no setup job under this key.
+        if (replayOnly && e instanceof PogoroError && e.status >= 400 && e.status < 500 && !isKeyReused(e)) return "";
+        if (!isKeyReused(e)) throw e;
+        continue; // another body holds this key (none this SDK sends): the next key
       }
-      if (!mine && !(await this.#setupAlive(entry.id))) {
-        drop();
-        continue;
+      if (!job.replayed) {
+        if (replayOnly) return "";
+        return job.id;
       }
-      ctx.setup = { slot, id: entry.id, entry };
-      return entry.id;
+      if (await this.#setupUsable(job.id)) return job.id;
+      last = job.id;
     }
+    if (replayOnly) return "";
+    const what = last ? `ended without installing them ${SETUP_KEY_TRIES} times (the last was ${last}; its output says why)` : "could not be submitted";
+    throw new PogoroError(0, "setup_failed", `the setup job that installs this GPU job's packages ${what}; try again later`, last ? { job_id: last } : {});
   }
 
   /**
-   * Submit a setup job for `ps` under `<key>:setup`: `{ id, created }`. A replay is an
-   * earlier call's job: it is used only while it can still finish, and else a new one is
-   * submitted under the next key (`<key>:setup:2`, `:3`, ...), so a retry never waits
-   * for a setup job that was cancelled or failed. `created` says this call made it.
+   * Whether a GPU job can wait for setup job `id`: queued, running or succeeded. Failed,
+   * cancelled, another end, or a 404 is no. The read is retried like any read; one that
+   * still fails is thrown, not guessed.
    */
-  async #newSetup(ps, project, key) {
-    const body = gpuSetup.setupJob(ps, project);
-    for (let n = 1; ; n++) {
-      const job = await this.#submit(body, "", { key: setupIdempotencyKey(key, n) });
-      const id = String(job.id);
-      if (!job.replayed) return { id, created: true };
-      // A replay may be an earlier call's job, even after this call's own retry (its
-      // first try may never have arrived): check it can still finish. One that answers
-      // this call's retry is taken as this call's (`created`), to cancel if it gives up.
-      if (await this.#setupAlive(id, { strict: true })) return { id, created: Boolean(job.ownReplay) };
-      if (n >= SETUP_KEY_TRIES) {
-        throw new PogoroError(0, "setup_unavailable", `the setup jobs under this idempotency key (${n} of them) all ended without installing the packages; use a new key`);
-      }
-    }
-  }
-
-  /**
-   * Whether a job can still wait for setup job `id`: it has not failed, been cancelled
-   * or been lost. An unanswered read counts as yes.
-   */
-  async #setupAlive(id, { strict = false } = {}) {
+  async #setupUsable(id) {
+    let job;
     try {
-      const job = await this.get(id);
-      if (strict && (!job || typeof job.status !== "string")) throw new PogoroError(0, "decode", `setup job ${id}: the read answered no job`);
-      // Strict (a replay from an earlier call): one that already succeeded did not leave
-      // the packages (they were checked first), so it is no use either.
-      return !TERMINAL_STATUSES.has(job?.status) || (!strict && job.status === "succeeded");
+      job = (await this.exchange("GET", `/jobs/${encodeURIComponent(id)}`, undefined, undefined, { accept: isJobRead })).data;
     } catch (e) {
-      // Strict (deciding whether a replay can be used): an unanswered read is not a guess.
-      if (strict) throw e;
-      return !(e instanceof PogoroError) || isTransient(e);
+      if (e instanceof PogoroError && e.status === 404) return false;
+      throw e;
     }
-  }
-
-  /**
-   * Give back `ctx`'s setup job. It is cancelled only when this client submitted it
-   * (not a replay), no job waits for it, and no other item holds it.
-   */
-  async #releaseSetup(ctx) {
-    const s = ctx?.setup;
-    if (!s) return;
-    ctx.setup = null;
-    const e = s.entry;
-    e.holders = Math.max(0, e.holders - 1);
-    if (e.holders > 0 || e.needed) return;
-    if (this.#setups.get(s.slot) === e) this.#setups.delete(s.slot);
-    if (e.created) await this.cancelQuietly(e.id);
+    return job.status === "succeeded" || !TERMINAL_STATUSES.has(job.status);
   }
 
   /** Whether every named artifact exists in the project and its file was written (a job's output is listed from the moment the job starts). */
@@ -1156,7 +1138,7 @@ export class Client {
    */
   async invoke(command, { timeout = 600, maxCostUsd, maxOutputBytes = 1 << 20, onLog, signal, ...runOptions } = {}) {
     signal?.throwIfAborted();
-    const job = await this.run(command, runOptions);
+    const job = await this.#runWith(command, runOptions, { signal });
     return this.#finish(job, { timeout, maxCostUsd, maxOutputBytes, onLog, signal });
   }
 
@@ -1177,31 +1159,35 @@ export class Client {
   /** Wait for a submitted job while reading its logs; see `invoke`. */
   async follow(jobId, { timeout = 600, maxCostUsd, maxOutputBytes = 1 << 20, onLog, signal, cancelOnExit = true } = {}) {
     const limit = maxCostUsd == null ? undefined : Math.round(maxCostUsd * 1e6);
+    const deadline = performance.now() / 1000 + timeout;
     const out = new OutputTail(maxOutputBytes);
     let seq = 0;
-    const drain = async () => {
+    const drain = async (until) => {
       // Logs are best effort: a failed log read must never cancel or fail the job.
       try {
-        for await (const c of this.logs(jobId, { afterSeq: seq })) {
+        for await (const c of this.#logPages(jobId, { afterSeq: seq, signal, until })) {
           seq = Math.max(seq, c.seq);
           onLog?.(c.text);
           out.push(c.text);
         }
       } catch (e) {
+        if (signal?.aborted) throw signal.reason;
         if (!(e instanceof PogoroError)) throw e;
       }
     };
     let job;
     try {
-      job = await this.wait(jobId, { timeout, maxCostMicros: limit, onPoll: drain, signal });
+      job = await this.wait(jobId, { timeout, maxCostMicros: limit, onPoll: () => drain(deadline), signal });
     } catch (e) {
       // Only the caller's own limits stop the job: its deadline or its signal. A failed
       // read (a 401, a 404) is thrown with the job left as it is; BudgetExceeded has
       // cancelled it already.
-      if (cancelOnExit && (e instanceof WaitTimeout || signal?.aborted)) await this.cancelQuietly(jobId);
+      if (cancelOnExit && (e instanceof WaitTimeout || signal?.aborted)) await this.#cancelQuietly(jobId, cancelUntil(deadline));
       throw e;
     }
-    await drain(); // the last lines can land after the final status
+    // The last lines can land after the final status: read for at most what is left of
+    // the wait, or a few seconds.
+    await drain(cancelUntil(deadline));
     const [text, truncated] = out.text();
     return new Result(job, text, truncated);
   }
@@ -1222,7 +1208,8 @@ export class Client {
    * other. An error (a refused submit, a failed read, an item's own timeout) stops new
    * submits, and is thrown once the jobs already running have ended: they are followed
    * to their end under their own `timeout` and `maxCostUsd` and the total, not cancelled
-   * (only `signal` and the total `maxCostUsd` cancel them early). With `keepGoing: true`
+   * (only `signal` and the total `maxCostUsd` cancel them early, and are then what is
+   * thrown), as is a job whose submit answers after the stop. With `keepGoing: true`
    * the error is put in its item's place while the rest run.
    * `onDone(index, result)` is called as each one ends, and `onProgress(counts)` each
    * time a job starts or ends. Aborting `signal` cancels the jobs that started and
@@ -1303,7 +1290,12 @@ export class Client {
 
     const halt = (e, { cancel = false } = {}) => {
       if (stop !== null) {
-        if (cancel) stopping.abort(); // a later abort or budget still cancels the rest
+        // After an item's error, a later abort or budget still cancels the rest, and is
+        // what is thrown.
+        if (cancel && !stopping.signal.aborted) {
+          stop = e;
+          stopping.abort();
+        }
         return;
       }
       stop = e;
@@ -1335,42 +1327,41 @@ export class Client {
       // One key for every try of this item: a refused submit is not stored, so
       // trying it again with the same key is a new submit.
       submit.idempotencyKey ??= newIdempotencyKey();
-      // The item's setup job (GPU packages), held across its tries and given back if it gives up.
-      const held = { setup: null };
       let delay = 1, job;
-      try {
-        for (;;) {
-          if (stop !== null) return;
-          itemSignal.throwIfAborted();
+      for (;;) {
+        if (stop !== null) return;
+        itemSignal.throwIfAborted();
+        try {
+          job = await this.#runWith(cmd, { ...submit }, { signal: itemSignal });
+          break;
+        } catch (e) {
+          if (!(e instanceof KeyLimitExceeded) || e.limit !== "concurrent_jobs") throw e;
+          const pause = linkSignals([itemSignal, detaching.signal]);
           try {
-            job = await this.#runWith(cmd, { ...submit }, held);
-            break;
-          } catch (e) {
-            if (!(e instanceof KeyLimitExceeded) || e.limit !== "concurrent_jobs") throw e;
-            const pause = linkSignals([itemSignal, detaching.signal]);
-            try {
-              await unlessAborted(this.sleep(delay, pause.signal), pause.signal); // a slot frees when one of ours ends
-            } catch (s) {
-              if (stop !== null && !itemSignal.aborted) return; // the batch stopped: submit no more
-              throw s;
-            } finally {
-              pause.dispose();
-            }
-            delay = Math.min(delay * 2, 30);
+            await unlessAborted(this.sleep(delay, pause.signal), pause.signal); // a slot frees when one of ours ends
+          } catch (s) {
+            if (stop !== null && !itemSignal.aborted) return; // the batch stopped: submit no more
+            throw s;
+          } finally {
+            pause.dispose();
           }
+          delay = Math.min(delay * 2, 30);
         }
-      } finally {
-        if (!job) await this.#releaseSetup(held);
       }
-      if (stop !== null) {
-        await this.cancelQuietly(job.id);
+      // Submitted while the batch was stopping. Cancelled when the stop cancels jobs (the
+      // signal, the total budget), unless it is a replay: that job is an earlier call's,
+      // made under the item's own key, and is never cancelled. Otherwise it is followed
+      // like a running sibling.
+      const lateReplay = stop !== null && job.replayed;
+      if (stopping.signal.aborted) {
+        if (!lateReplay) await this.cancelQuietly(job.id);
         return;
       }
       counts.running++;
       progress();
       let r;
       try {
-        r = await this.#finish(job, { timeout: jobTimeout, maxCostUsd: perJob, maxOutputBytes, onLog, signal: itemSignal });
+        r = await this.#finish(job, { timeout: jobTimeout, maxCostUsd: perJob, maxOutputBytes, onLog, signal: itemSignal, cancelOnExit: !lateReplay });
       } finally {
         counts.running--;
       }
@@ -1464,10 +1455,14 @@ export class Client {
     return this.#finish(job, { timeout, maxCostUsd, maxOutputBytes, onLog, signal });
   }
 
-  /** Cancel, ignoring a refusal (the job may have finished meanwhile). */
+  /** Cancel, ignoring a refusal (the job may have finished meanwhile) or a cancel that did not get through. */
   async cancelQuietly(jobId) {
+    return this.#cancelQuietly(jobId);
+  }
+
+  async #cancelQuietly(jobId, until) {
     try {
-      await this.cancel(jobId);
+      await this.#cancel(jobId, until);
     } catch (e) {
       if (!(e instanceof PogoroError)) throw e;
     }
@@ -1478,8 +1473,14 @@ export class Client {
     return (await this.exchange("GET", `/jobs/${encodeURIComponent(jobId)}`, undefined, undefined, { signal })).data;
   }
 
+  /** POST /v1/jobs/{id}/cancel. A cancel can be repeated, so one that gets no answer (or a 5xx) is sent again, like a read. */
   async cancel(jobId) {
-    await this.request("POST", `/jobs/${encodeURIComponent(jobId)}/cancel`);
+    await this.#cancel(jobId);
+  }
+
+  // `until` (performance.now() seconds) bounds each try and the retries.
+  async #cancel(jobId, until) {
+    await this.exchange("POST", `/jobs/${encodeURIComponent(jobId)}/cancel`, undefined, undefined, { idempotent: true, until });
   }
 
   /** The newest `limit` jobs (the API has no cursor for /jobs). */
@@ -1495,21 +1496,26 @@ export class Client {
    * passing outage never ends the wait early; any other failed read is thrown. With
    * `maxCostMicros`, a job whose cost passes it is cancelled and BudgetExceeded thrown.
    * `onPoll(job)` runs after each read. An aborted `signal` stops the wait at once, even
-   * mid-read (it does not cancel the job).
+   * mid-read (it does not cancel the job). No read runs past the deadline: each is given
+   * at most the time left.
    */
   async wait(jobId, { timeout = 600, poll = 1, backoff = 1.5, maxPoll = 15, maxCostMicros, onPoll, signal } = {}) {
     const deadline = performance.now() / 1000 + timeout;
+    // The first read is made even with no time left (a finished job is returned), and given FIRST_READ_S.
+    let until = Math.max(deadline, performance.now() / 1000 + FIRST_READ_S);
     let lastStatus = "unknown";
     for (;;) {
       signal?.throwIfAborted();
       let job;
       try {
-        // Not retried past the deadline (`until`), so the wait ends on time.
-        job = (await this.exchange("GET", `/jobs/${encodeURIComponent(jobId)}`, undefined, undefined, { signal, until: deadline })).data;
+        // Not retried or read past the deadline (`until`), so the wait ends on time.
+        job = (await this.exchange("GET", `/jobs/${encodeURIComponent(jobId)}`, undefined, undefined, { signal, until })).data;
+        until = deadline;
         if (!job || typeof job !== "object" || typeof job.status !== "string") {
           throw new PogoroError(0, "decode", "the job read answered no job");
         }
       } catch (e) {
+        until = deadline;
         if (signal?.aborted) throw signal.reason;
         if (!isTransient(e)) throw e;
         const now = performance.now() / 1000;
@@ -1526,7 +1532,7 @@ export class Client {
       if (onPoll) await onPoll(job);
       if (TERMINAL_STATUSES.has(job.status)) return job;
       if (maxCostMicros != null && costMicros(job) > maxCostMicros) {
-        await this.cancelQuietly(jobId);
+        await this.#cancelQuietly(jobId, cancelUntil(deadline));
         throw new BudgetExceeded(job, maxCostMicros);
       }
       const now = performance.now() / 1000;
@@ -1541,14 +1547,24 @@ export class Client {
    * parts every part's lines come merged, each prefixed "[part N] "; `part: N` reads
    * that part alone.
    */
-  async *logs(jobId, { afterSeq = 0, limit = 500, part } = {}) {
+  async *logs(jobId, { afterSeq = 0, limit = 500, part, signal } = {}) {
+    yield* this.#logPages(jobId, { afterSeq, limit, part, signal });
+  }
+
+  // logs(), and the drain of follow: `until` (performance.now() seconds) bounds each read,
+  // and no page is read past it. A page that does not move `after_seq` on is the last.
+  async *#logPages(jobId, { afterSeq = 0, limit = 500, part, signal, until }) {
     const p = part == null ? undefined : Math.trunc(Number(part));
     for (;;) {
-      const page = await this.request("GET", `/jobs/${encodeURIComponent(jobId)}/logs`, undefined, { after_seq: afterSeq, limit, part: p });
-      const chunks = page?.chunks ?? [];
+      signal?.throwIfAborted();
+      if (until !== undefined && performance.now() / 1000 >= until) return;
+      const page = (await this.exchange("GET", `/jobs/${encodeURIComponent(jobId)}/logs`, undefined, { after_seq: afterSeq, limit, part: p }, { signal, until })).data;
+      const chunks = Array.isArray(page?.chunks) ? page.chunks : [];
       if (chunks.length === 0) return;
       yield* chunks;
-      afterSeq = Math.max(page.next_seq ?? 0, chunks[chunks.length - 1].seq);
+      const next = Math.max(Number(page.next_seq ?? 0), Number(chunks[chunks.length - 1]?.seq));
+      if (!(next > afterSeq)) return;
+      afterSeq = next;
     }
   }
 
@@ -1784,10 +1800,7 @@ export class Client {
     const limit = typeof want?.size_bytes === "number" ? want.size_bytes : Infinity;
     const { url } = await this.request("GET", `/artifacts/${encodeURIComponent(artifactId)}/get`);
     const resp = await this.#transfer(url, { method: "GET" });
-    if (!resp.ok) {
-      const buf = await readBody(resp, this.#idleMs(), resp.abortTransfer).catch(() => new Uint8Array(0));
-      throw new PogoroError(resp.status, "storage", new TextDecoder().decode(buf.slice(0, 200)));
-    }
+    if (!resp.ok) throw await storageFailure(resp, this.#idleMs());
     const tmp = `${file}.pgr-${randomHex(6)}.part`;
     let out;
     const h = crypto.createHash("sha256");
@@ -1825,9 +1838,8 @@ export class Client {
   // has no cap. Error messages never carry the URL (it holds a signature).
   async raw(url, init = {}, { firstByteMs } = {}) {
     const resp = await this.#transfer(url, init, { firstByteMs });
-    const buf = await readBody(resp, this.#idleMs(), resp.abortTransfer);
-    if (!resp.ok) throw new PogoroError(resp.status, "storage", new TextDecoder().decode(buf.slice(0, 200)));
-    return buf;
+    if (!resp.ok) throw await storageFailure(resp, this.#idleMs());
+    return readBody(resp, this.#idleMs(), resp.abortTransfer);
   }
 
   // The idle timeout in ms, within what a timer can hold (about 24.8 days).
@@ -2076,6 +2088,35 @@ function errorFrom(status, raw) {
  * The whole body of `resp`, giving up (through `abort`) when no bytes arrive for
  * `idleMs`. A body that keeps moving has no time limit.
  */
+/**
+ * The PogoroError (code "storage") for a storage answer that is not 2xx: its status and,
+ * when the body is S3's XML error, its <Code>. Never the body itself, which may echo
+ * the presigned URL and its signature. At most STORAGE_ERROR_HEAD_BYTES are read.
+ */
+async function storageFailure(resp, idleMs) {
+  let head = new Uint8Array(0);
+  const enough = {};
+  try {
+    await readBody(resp, idleMs, resp.abortTransfer, (chunk) => {
+      const room = STORAGE_ERROR_HEAD_BYTES - head.length;
+      const next = new Uint8Array(head.length + Math.min(room, chunk.length));
+      next.set(head);
+      next.set(chunk.subarray(0, room), head.length);
+      head = next;
+      if (head.length >= STORAGE_ERROR_HEAD_BYTES) throw enough;
+    });
+  } catch {
+    // The status is the error; the body is only for its code.
+  }
+  return storageError(resp.status, resp.headers?.get?.("content-type") ?? "", new TextDecoder().decode(head));
+}
+
+function storageError(status, contentType, text) {
+  const xml = /xml/i.test(contentType) || /^\s*<(\?xml|Error[\s>])/.test(text);
+  const code = xml ? /<Code>\s*([A-Za-z0-9.]{1,64})\s*<\/Code>/.exec(text)?.[1] : undefined;
+  return new PogoroError(status, "storage", `storage answered ${status}${code ? ` (${code})` : ""}`, code ? { storage_code: code } : {});
+}
+
 async function readBody(resp, idleMs, abort, sink) {
   if (!resp.body?.getReader) {
     const all = new Uint8Array(await resp.arrayBuffer());
@@ -2350,27 +2391,79 @@ export function newIdempotencyKey() {
   return randomHex(16);
 }
 
-/** `key` if it is 1 to 128 characters of A-Z a-z 0-9 _ . : -, else RangeError. */
+/**
+ * `key` if it is 1 to 128 characters of A-Z a-z 0-9 _ . : -, else RangeError. Keys
+ * starting with `pgr-setup:` are the SDK's own (setup jobs), and refused too.
+ */
 export function checkIdempotencyKey(key) {
   if (typeof key !== "string" || !KEY_RE.test(key)) throw new RangeError("idempotencyKey must be 1 to 128 characters of A-Z a-z 0-9 _ . : -");
+  if (key.startsWith(SETUP_KEY_PREFIX)) throw new RangeError(`idempotencyKey may not start with ${SETUP_KEY_PREFIX} (the SDK's keys for setup jobs)`);
   return key;
 }
 
+const byCodePoint = (a, b) => {
+  // Code point order (as Python and Rust sort strings), not UTF-16 unit order.
+  const x = Array.from(a), y = Array.from(b);
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    const d = x[i].codePointAt(0) - y[i].codePointAt(0);
+    if (d) return d;
+  }
+  return x.length - y.length;
+};
+
 /**
- * The key of a GPU job's setup job (the one that installs its packages), from the
- * job's own key: `key:setup`, then `key:setup:2`, `:3`, ... (`attempt`) when an earlier
- * one can no longer finish; a long key is replaced by its SHA-256. Within the 128
- * characters of A-Z a-z 0-9 _ . : - that a key may have.
+ * The canonical JSON the Pogoro SDKs hash a setup job body with: keys sorted (by code
+ * point), no whitespace, strings as JSON.stringify writes them; sent as UTF-8. The same
+ * text as Python's `json.dumps(v, sort_keys=True, separators=(",", ":"),
+ * ensure_ascii=False)`. Numbers must be finite.
  */
-export function setupIdempotencyKey(key, attempt = 1) {
-  const suffix = attempt > 1 ? `:setup:${attempt}` : ":setup";
-  if (key.length + suffix.length <= 128) return key + suffix;
-  return sha256Hex(key) + suffix;
+export function canonicalJson(value) {
+  if (value === null || typeof value === "boolean" || typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new RangeError("canonical JSON has no NaN or Infinity");
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
+  if (typeof value === "object") {
+    const keys = Object.keys(value).filter((k) => value[k] !== undefined).sort(byCodePoint);
+    return "{" + keys.map((k) => JSON.stringify(k) + ":" + canonicalJson(value[k])).join(",") + "}";
+  }
+  throw new TypeError(`canonical JSON cannot hold a ${typeof value}`);
 }
 
-/** A definite refusal of a request (a 4xx): the server stored nothing for it. */
-function isRefusal(e) {
-  return e instanceof PogoroError && e.status >= 400 && e.status < 500;
+/**
+ * The idempotency key of a GPU package setup job: `pgr-setup:` and the SHA-256 (hex) of
+ * the canonical JSON of its body (`gpuSetup.setupJob(...)`), then `:2`, `:3` (`attempt`)
+ * for the next tries when an earlier one ended without installing the packages. It
+ * depends only on the package set and project, so every call, item, retry and process
+ * with the same packages replays the same setup job.
+ */
+export function setupIdempotencyKey(setupBody, attempt = 1) {
+  if (!setupBody || typeof setupBody !== "object" || Array.isArray(setupBody)) throw new TypeError("setupIdempotencyKey takes a setup job body");
+  const n = Number(attempt);
+  return SETUP_KEY_PREFIX + sha256Hex(canonicalJson(setupBody)) + (Number.isInteger(n) && n > 1 ? `:${n}` : "");
+}
+
+// A request body that is already JSON text, sent as is.
+class JsonText {
+  constructor(text) {
+    this.text = text;
+  }
+}
+
+/** A 2xx answer to a job submit that is a job: an object with an id. */
+function isJobAnswer(d) {
+  return d !== null && typeof d === "object" && !Array.isArray(d) && typeof d.id === "string" && d.id !== "";
+}
+
+/** A job read that is a job: an object with a status. */
+function isJobRead(d) {
+  return d !== null && typeof d === "object" && !Array.isArray(d) && typeof d.status === "string";
+}
+
+/** When a cancel after a wait (that ends at `deadline`) is given up: the time left, and at least CANCEL_GRACE_S. */
+function cancelUntil(deadline) {
+  return Math.max(deadline, performance.now() / 1000 + CANCEL_GRACE_S);
 }
 
 function isKeyReused(e) {

@@ -518,12 +518,13 @@ export class Client {
   cancelQuietly(jobId: string): Promise<void>;
   /** `signal` ends the read, and its retries, when it aborts. */
   get(jobId: string, opts?: { signal?: AbortSignal }): Promise<Job>;
+  /** A cancel can be repeated, so one with no answer (or a 5xx) is sent again, like a read. */
   cancel(jobId: string): Promise<void>;
   list(opts?: { limit?: number }): Promise<Job[]>;
   wait(jobId: string, opts?: { timeout?: number; poll?: number; backoff?: number; maxPoll?: number; maxCostMicros?: number;
     onPoll?: (job: Job) => unknown; signal?: AbortSignal }): Promise<Job>;
   /** A split job's parts come merged, each line prefixed "[part N] "; `part` reads one part. */
-  logs(jobId: string, opts?: { afterSeq?: number; limit?: number; part?: number }): AsyncGenerator<LogChunk>;
+  logs(jobId: string, opts?: { afterSeq?: number; limit?: number; part?: number; signal?: AbortSignal }): AsyncGenerator<LogChunk>;
   output(jobId: string): Promise<string>;
   whoami(): Promise<Whoami>;
   /** This API key's limits and usage; {} for a person's sign-in. */
@@ -583,15 +584,22 @@ export declare const DEFAULT_KEY_SCOPES: readonly string[];
 
 /** A fresh random idempotency key (32 hex characters). */
 export function newIdempotencyKey(): string;
-/** `key` if it is 1 to 128 of A-Z a-z 0-9 _ . : -, else RangeError. */
+/** `key` if it is 1 to 128 of A-Z a-z 0-9 _ . : - and does not start with `pgr-setup:` (the SDK's own), else RangeError. */
 export function checkIdempotencyKey(key: string): string;
 /**
  * @deprecated Unused since 0.4.1: the CPU fallback after a refused GPU submit is sent under the GPU submit's own key.
  * Returns what 0.4.0 used: `key:cpu` (a SHA-256 of a long key, plus ":cpu").
  */
 export function fallbackIdempotencyKey(key: string): string;
-/** The key of a GPU job's setup job: `key:setup`, or `key:setup:N` for `attempt` N > 1 (a SHA-256 of a long key, plus the suffix). */
-export function setupIdempotencyKey(key: string, attempt?: number): string;
+/** The prefix of the SDK's keys for GPU package setup jobs; a caller's key may not start with it. */
+export const SETUP_KEY_PREFIX: "pgr-setup:";
+/**
+ * The key of a GPU package setup job: `pgr-setup:` and the SHA-256 (hex) of the canonical JSON of its body
+ * (`gpuSetup.setupJob(...)`), plus `:N` for `attempt` N > 1. The same for every call with the same packages and project.
+ */
+export function setupIdempotencyKey(setupBody: Record<string, unknown>, attempt?: number): string;
+/** Sorted keys (by code point), no whitespace: the JSON a setup job's key is made from, and the bytes sent for it. */
+export function canonicalJson(value: unknown): string;
 /** A Retry-After header in seconds; null when absent, negative, not finite or not a number of seconds. */
 export function parseRetryAfter(value: string | null | undefined): number | null;
 /** Whether an error may pass on its own (no answer, a timeout, an unreadable answer, 429, a 5xx); waits keep polling through these. */

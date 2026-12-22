@@ -149,13 +149,20 @@ test("the old fallback key helper still answers as in 0.4.0", () => {
   assert.match(long, /^[0-9a-f]{64}:cpu$/);
 });
 
-test("the setup key stays within limits", () => {
-  assert.equal(setupIdempotencyKey("a"), "a:setup");
-  assert.equal(setupIdempotencyKey("k".repeat(122)), "k".repeat(122) + ":setup");
-  const long = setupIdempotencyKey("k".repeat(123));
-  assert.ok(long.length <= 128);
-  assert.match(long, /^[0-9a-f]{64}:setup$/);
-  assert.equal(checkIdempotencyKey(long), long);
+test("the setup key comes from the setup job's body, and callers may not use its prefix", () => {
+  const body = { project_id: "p1", image: "img", cpu: 2, command: ["sh", "-c", "x"] };
+  const k = setupIdempotencyKey(body);
+  assert.match(k, /^pgr-setup:[0-9a-f]{64}$/);
+  // Key order does not matter; any change to the body does.
+  assert.equal(setupIdempotencyKey({ command: ["sh", "-c", "x"], cpu: 2, image: "img", project_id: "p1" }), k);
+  assert.notEqual(setupIdempotencyKey({ ...body, project_id: "p2" }), k);
+  assert.equal(setupIdempotencyKey(body, 2), k + ":2");
+  assert.equal(setupIdempotencyKey(body, 3), k + ":3");
+  assert.ok((k + ":3").length <= 128);
+  assert.throws(() => setupIdempotencyKey("order-1"), TypeError);
+  for (const bad of ["pgr-setup:x", "pgr-setup:" + "a".repeat(64)]) assert.throws(() => checkIdempotencyKey(bad), /pgr-setup:/);
+  // Keys that only look alike are the caller's, as are the old :setup suffixes.
+  for (const ok of ["pgr-setupx", "x:pgr-setup:", "order-1:setup", "order-1:setup:2", "k".repeat(128)]) assert.equal(checkIdempotencyKey(ok), ok);
 });
 
 test("submit sends a prepared body", async (t) => {

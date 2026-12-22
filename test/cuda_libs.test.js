@@ -262,9 +262,10 @@ test("a refused GPU does not fall back to a crash", async (t) => {
   f.refuse = REFUSE_GPU;
   await assert.rejects(f.c.run("python a.py", { gpuEnabled: true, sources: { "a.py": "import tensorrt\n" } }),
     (e) => gpuRequired(e) && e.message.includes("refused") && !e.message.includes("and 0 gpu_required"));
-  // The setup job (TensorRT for the GPU job) is cancelled; no CPU job is sent.
+  // The setup job (TensorRT for the GPU job) is left to run (the SDK never cancels
+  // one); no CPU job is sent.
   assert.deepEqual(f.posts.map((p) => p.class), [undefined, "gpu.s"]);
-  assert.deepEqual(f.cancelled, ["j1"]);
+  assert.deepEqual(f.cancelled, []);
 });
 
 test("a GPU job with packages gets a setup job, then reuses it", async (t) => {
@@ -316,14 +317,15 @@ test("gpuEnabled with packages tries the GPU", async (t) => {
   let [setup, gpu] = f.posts;
   assert.deepEqual([gpu.class, job.fallback, job.setupJob], ["gpu.s", undefined, "j1"]);
   assert.equal(setup.image, PYTORCH);
-  // Refused: the setup job is cancelled and the job runs on CPUs, installing its packages
-  // itself. (A new client: this one would share the setup job the first run waits for.)
+  // Refused: the job runs on CPUs, installing its packages itself; the setup job is left
+  // to run (the SDK never cancels one).
   f.posts = [];
   f.refuse = REFUSE_GPU;
   job = await new Client(f.url, "k", { sleep: async () => {}, maxRetries: 0 }).run("python a.py", { gpuEnabled: true, packages: ["cupy"] });
   let cpu;
   [setup, gpu, cpu] = f.posts;
-  assert.deepEqual(f.cancelled, ["j1"]);
+  assert.deepEqual(f.cancelled, []);
+  assert.ok(setup.outputs && gpu.class === "gpu.s");
   assert.ok(cpu.command[2].includes("'cupy'"));
   assert.ok("PGR_ACCEL_SHIM" in cpu.env);
   assert.match(job.fallback, /refused/);

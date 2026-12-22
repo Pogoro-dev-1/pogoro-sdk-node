@@ -63,12 +63,17 @@ await c.run("true", { uploads: [{ path: "/work/x" }] });
 await c.run("true", { transport: "quic" });
 
 // 0.4.1: client fields, options and helpers.
-import { autoPlan, describeAuto, isTransient, parseRetryAfter, setupIdempotencyKey } from "pogoro";
+import { autoPlan, canonicalJson, describeAuto, isTransient, parseRetryAfter, setupIdempotencyKey, SETUP_KEY_PREFIX } from "pogoro";
 const c2 = new Client({ token: "t", transferTimeout: 120, dangerouslyAllowBrowser: false });
 const secs: number = c2.timeout + c2.maxRetries + c2.retryBase + c2.retryMax + c2.transferTimeout;
 const insecure: boolean = c2.allowInsecure;
 const f2: typeof globalThis.fetch = c2.fetch;
-const sk: string = setupIdempotencyKey("k");
+const sk: string = setupIdempotencyKey({ image: "python:3.12", project_id: "p1" }, 2);
+const cj: string = canonicalJson({ b: 1, a: [true, null] });
+const pre: "pgr-setup:" = SETUP_KEY_PREFIX;
+// @ts-expect-error the setup key comes from the setup job's body, not a caller's key
+setupIdempotencyKey("k");
+for await (const chunk of c2.logs("j1", { signal: new AbortController().signal })) chunk.text;
 const ra: number | null = parseRetryAfter("3");
 const tr: boolean = isTransient(new Error("x"));
 const info = await c2.jobSize();

@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createServer as createNetServer, connect } from "node:net";
 import {
-  Client, IdempotencyKeyReused, PogoroError, WaitTimeout, isTransient, parseRetryAfter, setupIdempotencyKey,
+  Client, IdempotencyKeyReused, PogoroError, WaitTimeout, isTransient, parseRetryAfter,
 } from "../src/node.js";
 import { Pipe, RelaySender } from "../src/relay.js";
 
@@ -243,85 +243,7 @@ test("follow keeps only the last maxOutputBytes as the logs arrive", async () =>
   assert.equal(small.output, logs.slice(0, 3).map((l) => l.text).join(""));
 });
 
-// -- setup jobs (GPU packages) --------------------------------------------------------
-function gpuServer({ mainRefusals = 0, replaySetup = false, setupStatus = "queued", refuseMain } = {}) {
-  let n = 0;
-  const st = { submits: [], cancels: [] };
-  const r = stub((m, p, init) => {
-    if (m === "GET" && p === "/projects") return json(200, { projects: [{ id: "p1", name: "default" }] });
-    if (m === "GET" && p === "/artifacts") return json(200, { artifacts: [] });
-    if (m === "POST" && p === "/jobs") {
-      const b = JSON.parse(init.body);
-      const setup = Boolean(b.outputs?.some((o) => String(o.artifact).startsWith("pgr-pkgs-")));
-      st.submits.push({ setup, key: init.headers["Idempotency-Key"], body: b });
-      if (!setup && refuseMain) return refuseMain(b);
-      if (!setup && mainRefusals-- > 0) return apiErr(429, "key_limit_reached", "at once", { limit: "concurrent_jobs" });
-      const id = `j${++n}`;
-      return json(201, { id, status: "queued", image: b.image }, setup && replaySetup ? { "Idempotent-Replayed": "true" } : {});
-    }
-    if (m === "POST" && p.endsWith("/cancel")) {
-      st.cancels.push(p.split("/")[2]);
-      return json(202, {});
-    }
-    if (m === "GET" && p.endsWith("/logs")) return json(200, { chunks: [], next_seq: 0 });
-    if (m === "GET" && /^\/jobs\/[^/]+$/.test(p)) {
-      const id = p.split("/")[2];
-      return json(200, { id, status: id === "j1" ? setupStatus : "succeeded", image: "i", exit_code: 0 });
-    }
-  });
-  return { ...r, st };
-}
-const GPU_ITEM = { command: "python train.py", gpu: true, runtime: "pytorch", packages: ["requests"] };
-
-test("the setup job's key is the job's key plus :setup", async () => {
-  const f = gpuServer();
-  const job = await f.c.run("python train.py", { gpu: true, runtime: "pytorch", packages: ["requests"], idempotencyKey: "order-9" });
-  const [setup, main] = f.st.submits;
-  assert.ok(setup.setup && !main.setup);
-  assert.deepEqual([setup.key, main.key], ["order-9:setup", "order-9"]);
-  assert.equal(job.setupJob, "j1");
-  assert.equal(setupIdempotencyKey("order-9"), "order-9:setup");
-});
-
-test("runMany: a key-limit retry keeps its setup job; items with the same packages share one", async () => {
-  let f = gpuServer({ mainRefusals: 3 });
-  await f.c.runMany([GPU_ITEM], { parallel: 1 });
-  assert.deepEqual(f.st.submits.map((s) => s.setup), [true, false, false, false, false]);
-  const mains = f.st.submits.filter((s) => !s.setup);
-  assert.ok(mains.every((s) => s.key === mains[0].key && JSON.stringify(s.body.after) === '["j1"]'));
-  assert.deepEqual(f.st.cancels, []);
-  f = gpuServer();
-  await f.c.runMany([GPU_ITEM, GPU_ITEM, GPU_ITEM], { parallel: 3 });
-  assert.equal(f.st.submits.filter((s) => s.setup).length, 1);
-  assert.ok(f.st.submits.filter((s) => !s.setup).every((s) => JSON.stringify(s.body.after) === '["j1"]'));
-  assert.deepEqual(f.st.cancels, []);
-});
-
-test("a setup job is cancelled only when this call made it and gave up", async () => {
-  // Made here, main refused: cancelled.
-  let f = gpuServer({ refuseMain: () => apiErr(400, "invalid", "no") });
-  await assert.rejects(f.c.run("python train.py", { gpu: true, runtime: "pytorch", packages: ["requests"] }), /no/);
-  assert.deepEqual(f.st.cancels, ["j1"]);
-  // A replay (an earlier call made it): left alone.
-  f = gpuServer({ replaySetup: true, refuseMain: () => apiErr(400, "invalid", "no") });
-  await assert.rejects(f.c.run("python train.py", { gpu: true, runtime: "pytorch", packages: ["requests"] }), /no/);
-  assert.deepEqual(f.st.cancels, []);
-  // Shared by another item whose job waits for it: left alone.
-  let calls = 0;
-  f = gpuServer({ refuseMain: (b) => (calls++ === 0 ? apiErr(400, "invalid", "no") : json(201, { id: "jm", status: "queued", image: b.image })) });
-  const rs = await f.c.runMany([GPU_ITEM, GPU_ITEM], { parallel: 2, keepGoing: true });
-  assert.ok(rs[0] instanceof PogoroError && rs[1].ok);
-  assert.equal(f.st.submits.filter((s) => s.setup).length, 1);
-  assert.deepEqual(f.st.cancels, []);
-});
-
-test("a failed shared setup job is not waited for again", async () => {
-  const f = gpuServer({ setupStatus: "failed" });
-  await f.c.run("python train.py", { gpu: true, runtime: "pytorch", packages: ["requests"] });
-  await f.c.run("python train.py", { gpu: true, runtime: "pytorch", packages: ["requests"] });
-  assert.equal(f.st.submits.filter((s) => s.setup).length, 2);
-});
-
+// -- errors ---------------------------------------------------------------------------
 test("IdempotencyKeyReused stays its own class", () => {
   assert.ok(new IdempotencyKeyReused(422, "idempotency_key_reused", "x") instanceof PogoroError);
 });
