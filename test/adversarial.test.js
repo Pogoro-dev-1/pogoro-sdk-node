@@ -587,3 +587,45 @@ test("an aborted invoke or batch item submits no job", async () => {
     assert.equal(f.st.posts.length, 0, call);
   }
 });
+
+test("get, list and logs throw invalid_response for a 2xx that is not the answer's shape", async () => {
+  let answer;
+  let reads = 0;
+  const fetch = async (url) => {
+    const p = new URL(url).pathname;
+    reads++;
+    if (p.endsWith("/cancel")) return json(202, {});
+    if (p.endsWith("/logs") && answer === "wait") return json(200, { chunks: [], next_seq: 0 });
+    if (answer === "wait") return json(200, reads > 2 ? { id: "j1", status: "succeeded", exit_code: 0 } : null);
+    return json(200, answer);
+  };
+  const c = new Client({ ...OPTS, fetch, sleep: async () => {} });
+  const bad = (status) => (e) => e instanceof PogoroError && e.code === "invalid_response" && e.status === status && !isTransient(e);
+  for (const a of [{}, [], null, { id: 7, status: "queued" }, { id: "", status: "queued" }, "j1"]) {
+    reads = 0;
+    answer = a;
+    await assert.rejects(c.get("j1"), bad(200), JSON.stringify(a));
+    assert.equal(reads, 1, "not retried");
+  }
+  for (const a of [{}, [], null, { jobs: {} }, { jobs: [null] }, { jobs: [{ status: "queued" }] }]) {
+    answer = a;
+    await assert.rejects(c.list(), bad(200), JSON.stringify(a));
+  }
+  for (const a of [{}, [], null, { chunks: {} }, { chunks: [null] }, { chunks: [{ seq: 1 }] }]) {
+    answer = a;
+    await assert.rejects(c.output("j1"), bad(200), JSON.stringify(a));
+  }
+  // The well-formed answers still pass.
+  answer = { id: "j1", status: "queued" };
+  assert.equal((await c.get("j1")).id, "j1");
+  answer = { jobs: [{ id: "j1", status: "queued" }] };
+  assert.deepEqual((await c.list()).map((j) => j.id), ["j1"]);
+  answer = { jobs: [] };
+  assert.deepEqual(await c.list(), []);
+  answer = { chunks: [], next_seq: 0 };
+  assert.equal(await c.output("j1"), "");
+  // wait still polls through a read that is not a job.
+  answer = "wait";
+  reads = 0;
+  assert.equal((await c.wait("j1", { timeout: 5 })).status, "succeeded");
+});

@@ -126,6 +126,12 @@
   no string `id`) is treated as no answer: the submit is sent again with the
   same key, which replays the stored job, and the bad answer is never returned.
   Without retries left it throws `PogoroError` with code `decode`.
+- `get`, `list` and `logs` (and `output`) throw `PogoroError` with code
+  `invalid_response`, carrying the answer's status, for a 2xx that is not what
+  they return: `get` a job (an object with a string `id`), `list` a `jobs` array
+  of jobs, `logs` a `chunks` array of `{ text }` chunks. Before, `get` returned
+  the bad answer as it was and `list`/`logs` read it as empty. `wait` still polls
+  through such a read, and `follow` still treats a bad log page as best effort.
 - `runMany`: a job whose submit answered after an error stopped the batch is
   followed to its end like the other running jobs, not cancelled. After an abort
   or a budget stop it is cancelled, unless it is a replay (an earlier call's job

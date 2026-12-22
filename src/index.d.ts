@@ -517,14 +517,21 @@ export class Client {
   invokeFile(file: string, opts?: RunFileOptions & Omit<InvokeOptions, keyof SubmitOptions>): Promise<Result>;
   follow(jobId: string, opts?: Omit<InvokeOptions, keyof SubmitOptions> & { cancelOnExit?: boolean }): Promise<Result>;
   cancelQuietly(jobId: string): Promise<void>;
-  /** `signal` ends the read, and its retries, when it aborts. */
+  /**
+   * `signal` ends the read, and its retries, when it aborts. A 2xx answer that is not a job
+   * (an object with a string `id`) throws PogoroError code `invalid_response`.
+   */
   get(jobId: string, opts?: { signal?: AbortSignal }): Promise<Job>;
   /** A cancel can be repeated, so one with no answer (or a 5xx) is sent again, like a read. */
   cancel(jobId: string): Promise<void>;
+  /** A 2xx answer with no `jobs` array of jobs throws PogoroError code `invalid_response`. */
   list(opts?: { limit?: number }): Promise<Job[]>;
   wait(jobId: string, opts?: { timeout?: number; poll?: number; backoff?: number; maxPoll?: number; maxCostMicros?: number;
     onPoll?: (job: Job) => unknown; signal?: AbortSignal }): Promise<Job>;
-  /** A split job's parts come merged, each line prefixed "[part N] "; `part` reads one part. */
+  /**
+   * A split job's parts come merged, each line prefixed "[part N] "; `part` reads one part.
+   * A 2xx page with no `chunks` array of `{ text }` chunks throws PogoroError code `invalid_response`.
+   */
   logs(jobId: string, opts?: { afterSeq?: number; limit?: number; part?: number; signal?: AbortSignal }): AsyncGenerator<LogChunk>;
   output(jobId: string): Promise<string>;
   whoami(): Promise<Whoami>;

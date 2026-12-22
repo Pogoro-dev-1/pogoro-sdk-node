@@ -624,6 +624,9 @@ pass it by one read's worth before it is cancelled; it throws `BudgetExceeded`.
 - A 2xx submit answer that is not a job (empty, `null`, no `id`) counts as no
   answer: the submit is sent again with the same key, and the bad answer is
   never returned.
+- `get`, `list` and `logs` throw `PogoroError` with code `invalid_response`
+  (and the answer's status) for a 2xx that is not a job, a `jobs` array or a
+  `chunks` array. `wait` polls through such a read as through any failed one.
 - A storage error (code `storage`) gives its HTTP status and, for S3's XML
   errors, the `<Code>` (`details.storage_code`), never the answer's text, which
   can echo the presigned URL.

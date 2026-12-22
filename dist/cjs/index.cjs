@@ -3274,7 +3274,7 @@ var Client = class {
         if (resp.ok) {
           const parsed = raw ? JSON.parse(raw) : null;
           if (accept && !accept(parsed)) throw new PogoroError(0, "decode", `${method} ${path2} answered ${resp.status} with no usable body`);
-          return { data: parsed, headers: resp.headers, retried: attempt > 0 };
+          return { data: parsed, headers: resp.headers, status: resp.status, retried: attempt > 0 };
         }
         err = errorFrom(resp.status, raw);
         retryable = statuses.has(resp.status) && (safe || resp.status === 429) && !NO_RETRY_CODES.has(err.code);
@@ -4258,9 +4258,14 @@ ${text}
       if (!(e instanceof PogoroError)) throw e;
     }
   }
-  /** GET /v1/jobs/{id}. `signal` ends the read (and its retries) when it aborts. */
+  /**
+   * GET /v1/jobs/{id}. `signal` ends the read (and its retries) when it aborts. A 2xx that
+   * is not a job (an object with a string `id`) throws PogoroError code `invalid_response`.
+   */
   async get(jobId, { signal } = {}) {
-    return (await this.exchange("GET", `/jobs/${encodeURIComponent(jobId)}`, void 0, void 0, { signal })).data;
+    const { data, status } = await this.exchange("GET", `/jobs/${encodeURIComponent(jobId)}`, void 0, void 0, { signal });
+    if (!isJobAnswer(data)) throw invalidResponse(status, `GET /jobs/${jobId}`, "a job");
+    return data;
   }
   /** POST /v1/jobs/{id}/cancel. A cancel can be repeated, so one that gets no answer (or a 5xx) is sent again, like a read. */
   async cancel(jobId) {
@@ -4272,8 +4277,9 @@ ${text}
   }
   /** The newest `limit` jobs (the API has no cursor for /jobs). */
   async list({ limit = 50 } = {}) {
-    const data = await this.request("GET", "/jobs", void 0, { limit });
-    return data?.jobs ?? [];
+    const { data, status } = await this.exchange("GET", "/jobs", void 0, { limit });
+    if (!isPlainObject(data) || !Array.isArray(data.jobs) || !data.jobs.every(isJobAnswer)) throw invalidResponse(status, "GET /jobs", "a list of jobs");
+    return data.jobs;
   }
   /**
    * Poll until the job is terminal, or throw WaitTimeout at `timeout` seconds; the interval
@@ -4340,8 +4346,11 @@ ${text}
     for (; ; ) {
       signal?.throwIfAborted();
       if (until !== void 0 && performance.now() / 1e3 >= until) return;
-      const page = (await this.exchange("GET", `/jobs/${encodeURIComponent(jobId)}/logs`, void 0, { after_seq: afterSeq, limit, part: p }, { signal, until })).data;
-      const chunks = Array.isArray(page?.chunks) ? page.chunks : [];
+      const { data: page, status } = await this.exchange("GET", `/jobs/${encodeURIComponent(jobId)}/logs`, void 0, { after_seq: afterSeq, limit, part: p }, { signal, until });
+      if (!isPlainObject(page) || !Array.isArray(page.chunks) || !page.chunks.every((c) => isPlainObject(c) && typeof c.text === "string")) {
+        throw invalidResponse(status, `GET /jobs/${jobId}/logs`, "a page of log chunks");
+      }
+      const chunks = page.chunks;
       if (chunks.length === 0) return;
       yield* chunks;
       const next = Math.max(Number(page.next_seq ?? 0), Number(chunks[chunks.length - 1]?.seq));
@@ -5113,6 +5122,10 @@ var JsonText = class {
 };
 function isJobAnswer(d) {
   return d !== null && typeof d === "object" && !Array.isArray(d) && typeof d.id === "string" && d.id !== "";
+}
+var isPlainObject = (d) => d !== null && typeof d === "object" && !Array.isArray(d);
+function invalidResponse(status, what, want) {
+  return new PogoroError(status, "invalid_response", `${what} answered ${status} with no ${want}`);
 }
 function isJobRead(d) {
   return d !== null && typeof d === "object" && !Array.isArray(d) && typeof d.status === "string";
