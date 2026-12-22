@@ -389,14 +389,25 @@ NVIDIA GPUs, and makes the job fit them:
 by a setup job it waits for (`job.setupJob`), and saved as two artifacts in
 your project that later GPU jobs with the same packages reuse.
 
-- The setup job's idempotency key is the job's key plus `:setup`.
-- Jobs on one client that need the same packages share one setup job while it
-  runs.
-- The setup job is cancelled only when this client started it and no
-  submitted job waits for it.
+- The SDK never cancels setup jobs. A setup job's key comes from its package
+  set (`pgr-setup:<sha256>`), so all calls with the same packages share one
+  setup job within the idempotency window, and its output (the package cache)
+  is reused. A GPU submit that is refused after its setup job was sent leaves
+  that setup job running; it may bill for up to about an hour of 2-CPU time.
+- The key is `pgr-setup:` and the SHA-256 of the setup job's body as canonical
+  JSON (sorted keys, no whitespace, UTF-8), which is also the exact body sent
+  (`setupIdempotencyKey`, `canonicalJson`). Your own keys may not start with
+  `pgr-setup:`.
+- A setup job that answers as a replay is checked first. Queued, running or
+  succeeded is used. If it failed, was cancelled or is gone, the next key is
+  tried (`:2`, then `:3`); after that the call throws `PogoroError` with code
+  `setup_failed`, naming the last setup job (`details.job_id`). A status read
+  that keeps failing is thrown, not guessed.
 - A retry with your own `idempotencyKey` replays the first job, also after its
-  setup job finished. If that setup job failed or was cancelled, the retry
-  gets `IdempotencyKeyReused`, and the first job (which waited for it) stands.
+  setup job finished: the SDK finds the setup job by its key and sends the
+  body that waits for it. If the first job waited for a setup job the SDK
+  cannot find that way (one that failed and was replaced, or one 0.4.0 made),
+  the retry gets `IdempotencyKeyReused`, and the first job stands.
 - Reuse goes by artifact name: anyone who can write artifacts in your project
   can change what later GPU jobs unpack. See
   [SECURITY.md](https://github.com/Pogoro-dev-1/pogoro-sdk-node/blob/main/SECURITY.md).
@@ -562,7 +573,12 @@ pass it by one read's worth before it is cancelled; it throws `BudgetExceeded`.
 - `invoke` (and `follow` and `runMany`) cancels the job only when the wait
   times out (`WaitTimeout`), when its `signal` aborts, or when it passes
   `maxCostUsd`. `cancelOnExit: false` on `follow` leaves the job running in the
-  first two cases. Cancelling a job that already finished is not an error.
+  first two cases. Cancelling a job that already finished is not an error. A
+  cancel that gets no answer or a 5xx is sent again.
+- A wait ends near its `timeout`: each read gets at most the time left (the
+  first read is always made, and given at least a second), and the cancel
+  after a timeout gets the time left or 2 seconds, whichever is longer. `invoke` checks its `signal` before each submit, so an early abort
+  submits nothing.
 - A failed status read never cancels a job. A dropped connection, a timeout, an
   answer that cannot be read, a 429 or a 5xx is retried at the next poll, with
   backoff, until the wait's `timeout`. Any other failed read (401, 403, 404) is
@@ -572,13 +588,23 @@ pass it by one read's worth before it is cancelled; it throws `BudgetExceeded`.
   (without `keepGoing`) stops new submits, and is thrown once the jobs already
   running have ended. Those jobs are not cancelled: each runs to its end under
   its own `timeout` and `maxCostUsd`, and the total `maxCostUsd` still applies.
-  Only `signal` and the total `maxCostUsd` cancel running jobs early.
+  So is a job whose submit answered after the stop. Only `signal` and the total
+  `maxCostUsd` cancel running jobs early, and then they are what is thrown, even
+  after an item's error stopped the batch. A job whose submit answered after a
+  stop as a replay of an earlier call's job (the item's own `idempotencyKey`)
+  is never cancelled by the batch: not by the stop, its `timeout` or `signal`.
 - A failed job is returned, not thrown: check `r.ok` or call
   `r.raiseForStatus()`. `r.output` keeps the last 1 MiB (`maxOutputBytes`),
   and no more is held in memory while the logs arrive; `r.truncated` says when
   it was cut.
 - API requests never follow redirects: a 3xx throws `PogoroError` with code
   `redirect_refused`, naming where it pointed.
+- A 2xx submit answer that is not a job (empty, `null`, no `id`) counts as no
+  answer: the submit is sent again with the same key, and the bad answer is
+  never returned.
+- A storage error (code `storage`) gives its HTTP status and, for S3's XML
+  errors, the `<Code>` (`details.storage_code`), never the answer's text, which
+  can echo the presigned URL.
 - Presigned downloads have no time cap while bytes keep arriving, and are given
   up after `transferTimeout` seconds (default 60, at most about 24 days) with
   none. An upload's progress cannot be seen, so a PUT gets a fixed limit: at

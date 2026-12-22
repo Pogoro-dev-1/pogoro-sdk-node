@@ -76,6 +76,10 @@ jobs run, and it returns presigned URLs and relay tickets.
   but the SDK has no value of its own to compare them with: the packages are
   built in the job, not here. So it cannot tell a setup job's output from
   other bytes stored under the same name.
+- A setup job's idempotency key (`pgr-setup:<sha256>`) is the SHA-256 of the
+  exact body sent, and the server replays a key only for the same bytes. So a
+  replayed setup job always ran that body; a different body under the key is
+  refused, and the SDK moves to the next key. The SDK never cancels setup jobs.
 
 **Your downloads.** `downloadArtifact(id, { verify: true })` and
 `saveArtifact` check the bytes against the size and SHA-256 that the server

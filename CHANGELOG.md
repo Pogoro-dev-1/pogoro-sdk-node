@@ -15,9 +15,27 @@
   `signal` and the total `maxCostUsd` still cancel them.
 - **`transferTimeout`**, a new option, throws `RangeError` for 0, a negative
   number or `Infinity`.
+- **Setup jobs are never cancelled.** The SDK never cancels setup jobs. A setup
+  job's key comes from its package set (`pgr-setup:<sha256>`), so all calls
+  with the same packages share one setup job within the idempotency window, and
+  its output (the package cache) is reused. A GPU submit that is refused after
+  its setup job was sent leaves that setup job running; it may bill for up to
+  about an hour of 2-CPU time. (0.4.0 also left it running.)
+- **A redelivered GPU job with packages may answer `IdempotencyKeyReused`
+  once.** A job that 0.4.0 stored waits on a setup job 0.4.0 submitted under a
+  random key. When the same message is delivered again on 0.4.1, the SDK
+  cannot find that setup job by its package set, so the key answers
+  `idempotency_key_reused` and that error is thrown. The first job stands.
+- **Keys starting with `pgr-setup:`** are the SDK's own, for setup jobs:
+  `idempotencyKey` values with that prefix throw `RangeError`.
 
 ### Security
 
+- Storage errors no longer carry the storage service's answer, which can echo
+  the presigned URL with its signature. A failed `raw`, `downloadArtifact`,
+  `saveArtifact` or single-PUT `uploadArtifact` throws `PogoroError` with code
+  `storage`, its HTTP status and, when the answer is S3's XML error, its
+  `<Code>` (also in `details.storage_code`). At most 4 KiB of the answer is read.
 - API requests no longer follow redirects. A 3xx answer (other than 304)
   throws `PogoroError` with code `redirect_refused`, naming the target host. Following one could send
   a request body to another origin, or move from https to plain http.
@@ -66,28 +84,44 @@
   `maxOutputBytes` of output in memory as logs arrive, rather than all of it
   until the end.
 - GPU setup jobs (the ones that install a GPU job's packages):
-  - A setup job is submitted under the key `<job key>:setup`, so retrying a
-    submit replays it rather than starting a second one.
-  - A `runMany` item retried after the concurrent-jobs limit keeps its setup job.
-  - Jobs on one client that need the same packages share one setup job while it
-    runs, unless that job failed.
-  - A setup job is cancelled only when this client started it (not a replay) and
-    no submitted job waits for it. Also kept when the main submit got no clear
-    answer (no answer, a timeout, a 5xx, an unreadable answer): the job may have
-    been stored, and then it waits for that setup job. Only a 4xx refusal lets go.
-  - A replayed setup job (from an earlier call with the same key) is checked
-    first. If it was cancelled, failed or was lost, a new one is submitted under
-    `<key>:setup:2` (then `:3`, ...), so a retry never waits for a dead setup job.
-    A replay that answers this call's own retry (the first answer was lost)
-    counts as this call's.
+  - A setup job's key comes from its body: `pgr-setup:` and the SHA-256 of the
+    body as canonical JSON (sorted keys, no whitespace, UTF-8), which is also the
+    exact body sent. Every call, `runMany` item, retry, redelivery and process
+    with the same packages in the same project replays one setup job, so a
+    retried GPU submit sends the same body and replays the first job.
+  - Calls on one client that need the same packages at the same time share one
+    lookup.
+  - A replayed setup job is checked first. Queued, running or succeeded is used;
+    one that failed, was cancelled or is gone moves to the next key (`:2`, then
+    `:3`), and then the call throws `setup_failed`, naming the last setup job.
+    A status read that keeps failing is thrown, not guessed.
   - A retry with your own `idempotencyKey` after the setup job finished finds the
     packages installed, so its body has no setup job and the key answers
-    `IdempotencyKeyReused`. The SDK then replays the setup job's key to get its
-    id and sends the body that waits for it, which replays the first job. A setup
-    key that replays nothing started a new setup job: it is cancelled, and the
-    error thrown.
-  - Remaining edge: if the first job's setup job failed or was cancelled, a retry
-    with the same key gets `IdempotencyKeyReused`; the first job stands.
+    `IdempotencyKeyReused`. The SDK then finds the setup job by its key (one
+    that succeeded too) and sends the body that waits for it, which replays the
+    first job. When no setup job answers as a replay, or that body is reused
+    too, the first error is thrown.
+  - The SDK never cancels a setup job (see Upgrading).
+- A 2xx answer to a submit that is not a job (empty, `null`, not an object, or
+  no string `id`) is treated as no answer: the submit is sent again with the
+  same key, which replays the stored job, and the bad answer is never returned.
+  Without retries left it throws `PogoroError` with code `decode`.
+- `runMany`: a job whose submit answered after an error stopped the batch is
+  followed to its end like the other running jobs, not cancelled. After an abort
+  or a budget stop it is cancelled, unless it is a replay (an earlier call's job
+  under the item's own key), which the batch never cancels (not on the stop, its
+  `timeout` or `signal`). After an item's error has
+  stopped a batch, a later abort or budget stop is what is thrown.
+- `invoke` and `runMany` items check `signal` before each submit (the setup job
+  and the job), so an early abort submits nothing more.
+- A cancel is sent again when it gets no answer or a 5xx, like a read.
+- `wait` and `follow` end near their deadline: each read gets at most the time
+  left (no longer the full request timeout past it; the first read is always
+  made, with at least a second), and the cancel after a timeout gets the time
+  left or 2 seconds, whichever is longer.
+- `follow` ends at its timeout and on abort even when the server's logs never
+  move on: a log page that does not advance `after_seq` is the last (`logs()`
+  too), and the log reads stop at the deadline. `logs()` takes `signal`.
 - The CPU fallback after a refused GPU submit is sent under the same
   idempotency key. A refused submit stores nothing, so the key is still free.
   If the key already ran on CPUs, the CPU body replays that job. If that is
@@ -106,7 +140,8 @@
   local file, checks it the same way by default, and removes a partial file.
   Both refuse a record with neither a SHA-256 digest nor a size, and
   `saveArtifact` stops as soon as more bytes arrive than the record says.
-- New exports `setupIdempotencyKey`, `parseRetryAfter` and `isTransient`.
+- New exports `setupIdempotencyKey(setupBody, attempt)`, `canonicalJson`,
+  `SETUP_KEY_PREFIX`, `parseRetryAfter` and `isTransient`.
 - `SECURITY.md`, `CONTRIBUTING.md` and CI on Node 18, 20, 22 and 24, Bun and
   Deno.
 
