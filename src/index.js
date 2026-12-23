@@ -4,7 +4,7 @@
 // built-ins are reached through platform.js, only by the features that read files.
 import { builtin, needBuiltin, processEnv, randomHex, sha256Async, sha256Base64Async, utf8Length } from "./platform.js";
 import { sha256Hex } from "./sha256.js";
-import { buildJob, isGpuClass, RUNTIMES } from "./runtimes.js";
+import { buildJob, GPU_CLASSES, RUNTIMES } from "./runtimes.js";
 import { infer as inferAuto, estimate as estimateAuto, describe as describeAuto } from "./auto.js";
 import * as cudaLibs from "./cuda_libs.js";
 import * as gpuSetup from "./gpu_setup.js";
@@ -626,7 +626,9 @@ export class Client {
     const staged = await this.#stageInputs({ uploads, transport, inputsMode, onTransferNote, inputs: plain.inputs, projectId: plain.project_id });
     if (staged) Object.assign(plain, staged.fields);
     try {
-      return await this.#run(command, key, { resources, onEstimate, sources, dataBytes, gpuEnabled, emulateGpu, parts, plain }, ctx);
+      const job = await this.#run(command, key, { resources, onEstimate, sources, dataBytes, gpuEnabled, emulateGpu, parts, plain }, ctx);
+      if (ctx.ownKey) this.#stored(key, job);
+      return job;
     } finally {
       if (staged?.fields.relay_client_key) this.#relayPlans.delete(staged.fields.relay_client_key);
     }
@@ -643,6 +645,8 @@ export class Client {
     const split = (body) => markParts(body, partAware);
     const mode = gpuMode(this.gpuEnabled, gpuEnabled, emulateGpu, plain.gpu, plain);
     const libs = cudaLibs.detect(command, sources, plain.packages);
+    // Your own key, when this client knows it has a record (see #withPackages).
+    const known = ctx.ownKey && this.#keyHasRecord(key) ? key : "";
     if (resources != null) {
       if (resources !== "auto") throw new RangeError("resources must be \"auto\" (or left out to size the job yourself)");
       const info = await this.jobSize();
@@ -650,11 +654,11 @@ export class Client {
       const plan = planFor(mode);
       await confirmEstimate(plan, onEstimate);
       const body = split({ ...plan.submit.body });
-      if (!isGpuClass(body.class)) {
+      if (!GPU_CLASSES.includes(body.class)) {
         if (mode === "cpu" || plan.reasons.includes("cuda_fallback")) refuseCpu(libs);
         return this.#submit(body, "", { key, signal: ctx.signal });
       }
-      const ready = await this.#withPackages(body, plan.submit.packages, libs, plain.image, ctx.signal);
+      const ready = await this.#withPackages(body, plan.submit.packages, libs, plain.image, ctx.signal, known);
       if (mode === "auto") {
         return this.#submitOrFallBack(ready, ctx, async () => {
           refuseCpu(libs);
@@ -674,18 +678,18 @@ export class Client {
       if (m === "gpu") {
         // GPU mode is for PyTorch code: a GPU job on the pytorch runtime unless one is named.
         opts = { ...opts };
-        if ((opts.gpu == null || opts.gpu === false) && !isGpuClass(opts.jobClass ?? opts.class)) opts.gpu = true;
+        if ((opts.gpu == null || opts.gpu === false) && !GPU_CLASSES.includes(opts.jobClass ?? opts.class)) opts.gpu = true;
         if (opts.runtime == null && opts.image == null && opts.installer == null) opts.runtime = "pytorch";
       }
       // A GPU job gets its packages from a setup job (it has no network).
       const { packages, ...noPackages } = opts;
       let p = this.prepare(command, { ...noPackages, emulateGpu: m === "cpu" });
-      if (!isGpuClass(p.options.class) && packages?.length) p = this.prepare(command, { ...opts, emulateGpu: m === "cpu" });
+      if (!GPU_CLASSES.includes(p.options.class) && packages?.length) p = this.prepare(command, { ...opts, emulateGpu: m === "cpu" });
       return split({ ...p.options, image: p.image, command: p.command });
     };
     const ready = async (m) => {
       const body = await bodyFor(m);
-      if (isGpuClass(body.class)) return this.#withPackages(body, plain.packages, libs, plain.image, ctx.signal);
+      if (GPU_CLASSES.includes(body.class)) return this.#withPackages(body, plain.packages, libs, plain.image, ctx.signal, known);
       return [body, ""];
     };
     if (mode === "auto") {
@@ -706,7 +710,9 @@ export class Client {
     const staged = await this.#stageInputs({ uploads, transport, inputsMode, onTransferNote, inputs: out.inputs, projectId: out.project_id });
     if (staged) Object.assign(out, staged.fields);
     try {
-      return await this.#submit(out, "", { key });
+      const job = await this.#submit(out, "", { key });
+      if (idempotencyKey != null) this.#stored(key, job);
+      return job;
     } finally {
       if (staged?.fields.relay_client_key) this.#relayPlans.delete(staged.fields.relay_client_key);
     }
@@ -967,8 +973,9 @@ export class Client {
    *   job passed over on the way. The API has no lookup by key, so this submits the setup
    *   job: if none was stored under its key, that makes one, left running (at most one
    *   per package set in the idempotency window, since the key then names it).
-   * - No setup job to wait for (every setup key passed over: `setup_failed`): the same
-   *   resends as the second case, once the key is known to have a record (see #afterSetupFailed).
+   * - No setup job to wait for (every setup key passed over: `setup_failed`), for a key
+   *   this client knows has a record: the same resends as the second case (see
+   *   #afterSetupFailed).
    * When none of them replays the job, the first error is thrown.
    */
   async #submitReady(ready, key, ctx, cpuReplay = null) {
@@ -1027,36 +1034,15 @@ export class Client {
   }
 
   /**
-   * Every setup key was passed over (`ready.setupFailed`, a `setup_failed` error), but with
-   * your own key an earlier call may have stored its job, waiting for one of those setup
-   * jobs or for none. Its bodies are resent only once the key is known to have a record: a
-   * key with none would make a job from them that cannot get its packages. The proof is
-   * this body waiting for NO_JOB_ID, which is no job id: the server checks the key before
-   * the body, so a key with a record answers IdempotencyKeyReused, and one with none is
-   * refused (an unknown `after` id), which stores nothing. Then, as after any reused key:
-   * the CPU fallback body (auto mode) and #resendPassedOver. Otherwise, or when none of
-   * them replays the job, the setup_failed error is thrown. At most 2 + 1 + SETUP_KEY_TRIES
-   * POSTs.
+   * Every setup key was passed over (`ready.setupFailed`, a `setup_failed` error) for a
+   * call with your own key that this client knows has a record (see #withPackages): an
+   * earlier call stored its job, waiting for one of those setup jobs or for none. Each
+   * resend goes only to that key, so it replays or is refused as reused, and never makes a
+   * job: the CPU fallback body (auto mode), then #resendPassedOver. When none of them
+   * replays the job, the setup_failed error is thrown. At most 1 + 1 + SETUP_KEY_TRIES POSTs.
    */
   async #afterSetupFailed(ready, key, ctx, cpuReplay) {
     const e = ready.setupFailed;
-    if (!ctx.ownKey) throw e;
-    let probe;
-    try {
-      probe = await this.#submit(ready.retryWithSetup(NO_JOB_ID), "", { key, signal: ctx.signal });
-    } catch (r) {
-      if (!(r instanceof PogoroError)) throw r; // an abort, say
-      if (!isKeyReused(r)) throw e; // no record (or no clear answer): nothing to replay
-    }
-    if (probe) {
-      // A replay: the job stored under the key's CPU fallback key (0.4.0), which the server
-      // gives for a key with no record of its own; never a job made from the probe itself.
-      if (probe.replayed && !(probe.after ?? []).includes(NO_JOB_ID)) return probe;
-      if (probe.replayed) throw e;
-      // A server that took an `after` that is no job id: the job can never get its packages.
-      await this.cancel(probe.id).catch(() => {});
-      throw e;
-    }
     if (cpuReplay) {
       const job = await cpuReplay();
       if (job) return job;
@@ -1069,11 +1055,12 @@ export class Client {
   /**
    * `[body, setup job id]`: a GPU job's body with its packages ready, and the id of
    * the setup job that installs them ("" when they were stored before, or none are
-   * needed). See gpu_setup.js. When no setup job can install them (`setup_failed`) and the
-   * lookup passed over setup jobs an earlier call may have waited for, an empty array
-   * with `setupFailed` set instead, for #submitReady's resends; it is never sent.
+   * needed). See gpu_setup.js. When no setup job can install them, `setup_failed` is thrown,
+   * as in 0.4.1; but for `knownKey`, your own key that this client knows has a record (see
+   * #keyHasRecord), an empty array with `setupFailed` set instead, for #submitReady's
+   * resends to that key (it is never sent).
    */
-  async #withPackages(body, packages, libs, image, signal) {
+  async #withPackages(body, packages, libs, image, signal, knownKey = "") {
     const ps = gpuSetup.packageSet(body.image, packages, libs, { knownImage: image == null, arch: body.arch });
     if (ps === null) return [body, ""];
     if (body.image === RUNTIMES.cuda.image) {
@@ -1086,7 +1073,7 @@ export class Client {
       try {
         ({ id: setup, skipped } = await this.#setupFor(gpuSetup.setupJob(ps, project), signal));
       } catch (e) {
-        if (!(e instanceof PogoroError && e.code === "setup_failed" && e[PASSED_OVER]?.length)) throw e;
+        if (!(knownKey && e instanceof PogoroError && e.code === "setup_failed" && e[PASSED_OVER])) throw e;
         failed = e;
         skipped = e[PASSED_OVER];
       }
@@ -1108,6 +1095,32 @@ export class Client {
   // This client's setup lookups in flight, by setup key: calls that need the same
   // packages at the same time share one. An entry goes when it settles.
   #setups = new Map();
+
+  // Your own idempotency keys this client stored a job under (a new job, not a replay),
+  // each with the time (performance.now() seconds) until which the server surely still
+  // holds the record. At most KNOWN_KEYS_MAX, the oldest dropped first.
+  #knownKeys = new Map();
+
+  /** Note that `job`, the answer to a submit with your own `key`, may be its first record. */
+  #stored(key, job) {
+    // A replay's record may be close to expiring: only a new job dates it.
+    if (!job || job.replayed) return;
+    this.#knownKeys.delete(key);
+    this.#knownKeys.set(key, performance.now() / 1000 + KNOWN_KEY_TTL_S);
+    while (this.#knownKeys.size > KNOWN_KEYS_MAX) this.#knownKeys.delete(this.#knownKeys.keys().next().value);
+  }
+
+  /**
+   * Whether this client stored a job under `key` within the idempotency window, so a
+   * POST with it can only replay or be refused as reused.
+   */
+  #keyHasRecord(key) {
+    const until = this.#knownKeys.get(key);
+    if (until === undefined) return false;
+    if (performance.now() / 1000 < until) return true;
+    this.#knownKeys.delete(key);
+    return false;
+  }
 
   /**
    * `{ id, skipped }` of a setup job for the setup job body `body` (see #findSetup),
@@ -2145,7 +2158,7 @@ export function autoPlan(info, command, options, prepare) {
   const kw = { ...final, runtime: runRuntime, image, gpu: runGpu, defaultRuntime, emulateGpu: fallback };
   // A GPU job gets its packages from a setup job (see Client.run).
   let prepared = prepare(command, kw);
-  const gpuPackages = isGpuClass(prepared.options.class) ? pkgs : [];
+  const gpuPackages = GPU_CLASSES.includes(prepared.options.class) ? pkgs : [];
   if (pkgs.length && !gpuPackages.length) prepared = prepare(command, { ...kw, packages: pkgs });
   const body = { ...prepared.options, image: prepared.image, command: prepared.command };
   const timeoutS = Number(body.timeout_s) || 3600;
@@ -2502,7 +2515,7 @@ function checkTransferUrl(url, allowInsecure) {
  * `defaultEnabled` is the client's setting; `gpuEnabled` (per call) wins over it.
  */
 export function gpuMode(defaultEnabled, gpuEnabled, emulateGpu, gpu, options = {}) {
-  const namedGpu = (gpu != null && gpu !== false) || isGpuClass(options.jobClass || options.class);
+  const namedGpu = (gpu != null && gpu !== false) || GPU_CLASSES.includes(options.jobClass || options.class);
   if (emulateGpu) {
     if (namedGpu) throw new RangeError("emulateGpu runs on CPUs; leave out gpu and the GPU jobClass");
     return "cpu";
@@ -2673,11 +2686,10 @@ function isRefusal(e) {
   return e instanceof PogoroError && e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429 && !NO_RETRY_CODES.has(e.code);
 }
 
-/**
- * An `after` entry that is no job id (not a UUID), so the server refuses a body naming it
- * when the key has no record (see #afterSetupFailed); never a job's real dependency.
- */
-const NO_JOB_ID = "pgr-no-setup-job";
+// How long after a new job this client counts on its key's record (see #keyHasRecord):
+// the server keeps one for 24 hours, less an hour's margin. And how many keys it keeps.
+const KNOWN_KEY_TTL_S = 23 * 3600;
+const KNOWN_KEYS_MAX = 4096;
 
 /** Statuses the server queues a job again from: a setup job in one is still alive. */
 const REQUEUED_STATUSES = new Set(["lost", "preempted"]);

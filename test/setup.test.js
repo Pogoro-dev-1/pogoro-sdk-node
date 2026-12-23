@@ -19,7 +19,7 @@ const isSetup = (b) => Boolean(b?.outputs?.some((o) => String(o.artifact).starts
  * `refuse(req)` refuses a new job (stores nothing); `lose(req)` stores the job and then
  * loses the answer. `req` is { m, p, key, body, setup }.
  */
-function server({ pre = () => null, refuse = () => null, lose = () => false, read = () => null, storage = () => null, cpuAlias = false, cpuAliasAnyBody = false } = {}) {
+function server({ pre = () => null, refuse = () => null, lose = () => false, read = () => null, storage = () => null, cpuAlias = false } = {}) {
   const st = { keys: new Map(), jobs: new Map(), posts: [], cancels: [], n: 0, artifacts: [] };
   const fetch = async (url, init = {}) => {
     const u = new URL(url);
@@ -42,11 +42,9 @@ function server({ pre = () => null, refuse = () => null, lose = () => false, rea
       st.posts.push(req);
       // cpuAlias: as the production server does, a key with no record is answered with the
       // job stored under `<key>:cpu` (the CPU fallback key of 0.4.0).
-      // cpuAliasAnyBody: as production, the `<key>:cpu` job is given without comparing bodies.
-      const alias = !st.keys.has(key) && (cpuAlias || cpuAliasAnyBody);
-      let prev = st.keys.get(key) ?? (alias ? st.keys.get(key + ":cpu") : undefined);
+      let prev = st.keys.get(key) ?? (cpuAlias ? st.keys.get(key + ":cpu") : undefined);
       const replay = Boolean(prev);
-      if (prev && prev.raw !== init.body && !(alias && cpuAliasAnyBody)) return apiErr(422, "idempotency_key_reused", "another body");
+      if (prev && prev.raw !== init.body) return apiErr(422, "idempotency_key_reused", "another body");
       if (!prev) {
         // No await between the lookup and the store: concurrent submits with one key make one job.
         const r = refuse(req, st);
@@ -563,9 +561,12 @@ const mainJobs = (f) => [...f.st.jobs.values()].filter((j) => !j.setup);
 // A main POST's bytes without its `after` (the resends may change only that).
 const cutAfter = (raw) => raw.replace(/,?"after":\[[^\]]*\]/, "");
 
-/** A waited for setup job :1 under key K; then :1, :2 and :3 each succeeded and lost their packages. */
-async function allKeysGone(f, K, opts = GPU) {
-  const a = await f.mk().run("python t.py", { ...opts, idempotencyKey: K });
+/**
+ * `client` stored a job under key K waiting for setup job :1; then :1, :2 and :3 each
+ * succeeded and lost their packages.
+ */
+async function allKeysGone(f, K, opts = GPU, client = f.mk()) {
+  const a = await client.run("python t.py", { ...opts, idempotencyKey: K });
   f.finish(a.setupJob, "succeeded");
   for (let i = 0; i < 2; i++) {
     f.st.artifacts.length = 0;
@@ -577,21 +578,27 @@ async function allKeysGone(f, K, opts = GPU) {
   return a;
 }
 
-test("N1: every setup key passed over, and your own key replays its first job before setup_failed is thrown", async () => {
+test("N1: every setup key passed over, and a key this client stored replays its first job before setup_failed is thrown", async () => {
   const f = server();
-  const a = await allKeysGone(f, "msg-1");
+  const c = f.mk();
+  const a = await allKeysGone(f, "msg-1", GPU, c);
   const aRaw = f.st.posts.find((p) => p.key === "msg-1").raw;
   const [mains, posts] = [mainJobs(f).length, f.st.posts.length];
-  const b = await f.mk().run("python t.py", { ...GPU, idempotencyKey: "msg-1" });
+  const b = await c.run("python t.py", { ...GPU, idempotencyKey: "msg-1" });
   assert.deepEqual([b.id, b.replayed, b.setupJob, mainJobs(f).length], [a.id, true, a.setupJob, mains]);
   const sent = f.st.posts.slice(posts).filter((p) => !p.setup);
-  // The probe (after: no job id), the body without a setup job, then the passed-over one A waited for.
-  assert.ok(sent.length <= 2 + 3, `bounded: ${sent.length}`);
+  // The body without a setup job, then the passed-over one A waited for.
+  assert.equal(sent.length, 2);
   assert.ok(sent.every((p) => p.key === "msg-1" && cutAfter(p.raw) === cutAfter(aRaw)), "only `after` differs from A's bytes");
   assert.deepEqual(f.st.cancels, []);
   // A keyless call in the same state: setup_failed, and not one main POST.
-  const before = f.st.posts.length;
-  await assert.rejects(f.mk().run("python t.py", GPU), (e) => e.code === "setup_failed");
+  let before = f.st.posts.length;
+  await assert.rejects(c.run("python t.py", GPU), (e) => e.code === "setup_failed");
+  assert.equal(f.st.posts.slice(before).filter((p) => !p.setup).length, 0);
+  // The same key on another client, which does not know it has a record: setup_failed as in
+  // 0.4.1, and not one main POST (a key with no record would make a job from it).
+  before = f.st.posts.length;
+  await assert.rejects(f.mk().run("python t.py", { ...GPU, idempotencyKey: "msg-1" }), (e) => e.code === "setup_failed");
   assert.equal(f.st.posts.slice(before).filter((p) => !p.setup).length, 0);
 });
 
@@ -602,10 +609,8 @@ test("N1: a fresh key whose package set used up every setup key gets setup_faile
   await assert.rejects(f.mk().run("python t.py", { ...GPU, idempotencyKey: "fresh" }),
     (e) => e instanceof PogoroError && e.code === "setup_failed" && e.details.job_id === setupJobs(f)[2].id);
   assert.equal(mainJobs(f).length, mains, "no main job made");
-  // Only the probe, which the server refuses for its `after` (a refusal stores nothing).
-  const sent = f.st.posts.slice(posts).filter((p) => !p.setup);
-  assert.equal(sent.length, 1);
-  assert.deepEqual(JSON.parse(sent[0].raw).after, ["pgr-no-setup-job"]);
+  // Not one main POST: only a key known to have a record gets a resend.
+  assert.equal(f.st.posts.slice(posts).filter((p) => !p.setup).length, 0);
   assert.equal(f.st.keys.has("fresh"), false);
   assert.deepEqual(f.st.cancels, []);
 });
@@ -613,7 +618,8 @@ test("N1: a fresh key whose package set used up every setup key gets setup_faile
 test("N1: the replay works when the passed-over setup jobs are mixed (failed and gone), and in auto mode", async () => {
   // A waited for :1, which failed; :2 and :3 succeeded and lost their packages.
   const f = server();
-  const a = await f.mk().run("python t.py", { ...GPU, idempotencyKey: "mix" });
+  const c = f.mk();
+  const a = await c.run("python t.py", { ...GPU, idempotencyKey: "mix" });
   f.finish(a.setupJob, "failed");
   for (let i = 0; i < 2; i++) {
     f.st.artifacts.length = 0;
@@ -622,15 +628,16 @@ test("N1: the replay works when the passed-over setup jobs are mixed (failed and
   }
   f.st.artifacts.length = 0;
   const mains = mainJobs(f).length;
-  const b = await f.mk().run("python t.py", { ...GPU, idempotencyKey: "mix" });
+  const b = await c.run("python t.py", { ...GPU, idempotencyKey: "mix" });
   assert.deepEqual([b.id, b.replayed, mainJobs(f).length], [a.id, true, mains]);
   // Auto mode: A ran on the GPU waiting for :1; all three keys gone since.
   const g = server();
   const auto = { gpuEnabled: true, packages: ["requests"] };
-  const c = await allKeysGone(g, "auto-1", auto);
+  const h = g.mk();
+  const e = await allKeysGone(g, "auto-1", auto, h);
   const n = mainJobs(g).length;
-  const d = await g.mk().run("python t.py", { ...auto, idempotencyKey: "auto-1" });
-  assert.deepEqual([d.id, d.replayed, mainJobs(g).length], [c.id, true, n]);
+  const d = await h.run("python t.py", { ...auto, idempotencyKey: "auto-1" });
+  assert.deepEqual([d.id, d.replayed, mainJobs(g).length], [e.id, true, n]);
 });
 
 test("N2: setup_failed counts the setup jobs that are gone and those that ended, whatever the order", async () => {
@@ -668,15 +675,16 @@ test("N3: a redelivery whose first setup job failed replays its first job", asyn
   assert.ok(sent.length <= 5, `bounded: ${sent.length}`);
   assert.ok(sent.every((p) => cutAfter(p.raw) === cutAfter(aRaw)));
   assert.deepEqual(f.st.cancels, []);
-  // Every setup key failed: still the first job.
+  // Every setup key failed: still the first job, on the client that stored it.
   const g = server();
-  const c = await g.mk().run("python t.py", { ...GPU, idempotencyKey: "msg-g" });
+  const gc = g.mk();
+  const c = await gc.run("python t.py", { ...GPU, idempotencyKey: "msg-g" });
   g.finish(c.setupJob, "failed");
   for (let i = 0; i < 2; i++) {
     await g.mk().run("python t.py", GPU);
     g.finish(g.setups().find((j) => j.status === "queued").id, "failed");
   }
-  const d = await g.mk().run("python t.py", { ...GPU, idempotencyKey: "msg-g" });
+  const d = await gc.run("python t.py", { ...GPU, idempotencyKey: "msg-g" });
   assert.deepEqual([d.id, d.replayed], [c.id, true]);
 });
 
@@ -691,20 +699,19 @@ test("a setup job that is lost or preempted is used: the server queues it again"
   }
 });
 
-test("any class that starts with gpu. is a GPU class: its packages come from a setup job", async () => {
+test("isGpuClass reads a job's class; request bodies treat only GPU_CLASSES as GPU classes, as 0.4.1", async () => {
   const { isGpuClass, GPU_CLASSES } = await import("../src/node.js");
   assert.deepEqual([isGpuClass("gpu.xl"), isGpuClass("gpu.s"), isGpuClass("gpux"), isGpuClass(""), isGpuClass(undefined)], [true, true, false, false, false]);
   assert.deepEqual(GPU_CLASSES, ["gpu.s", "gpu.m", "gpu.l"]);
+  // gpu.xl is not in GPU_CLASSES: no setup job, and emulateGpu does not refuse it (0.4.1's bodies).
   const f = server();
-  const job = await f.mk().run("python t.py", { jobClass: "gpu.xl", runtime: "pytorch", packages: ["requests"] });
+  const job = await f.mk().run("echo hi", { jobClass: "gpu.xl", runtime: "pytorch" });
   const main = f.st.posts.find((p) => !p.setup).body;
   assert.equal(main.class, "gpu.xl");
-  assert.ok(job.setupJob && f.setups().length === 1);
-  assert.deepEqual(main.after, [job.setupJob]);
-  assert.equal(main.network ?? "none", "none");
-  assert.ok(!JSON.stringify(main.command).includes("pip install"));
-  // emulateGpu refuses it as a GPU class, as it does gpu.s.
-  assert.throws(() => f.mk().prepare("python t.py", { jobClass: "gpu.xl", emulateGpu: true }), /emulateGpu runs on CPUs/);
+  assert.equal(job.setupJob, undefined);
+  assert.equal(f.setups().length, 0);
+  assert.doesNotThrow(() => f.mk().prepare("python t.py", { jobClass: "gpu.xl", emulateGpu: true }));
+  assert.throws(() => f.mk().prepare("python t.py", { jobClass: "gpu.s", emulateGpu: true }), /emulateGpu runs on CPUs/);
 });
 
 test("a call aborted while its setup lookup is under way may still submit the setup job, even as the only caller", async () => {
@@ -747,20 +754,30 @@ test("N3, packages stored again: a redelivery whose first setup job failed repla
   assert.deepEqual(f.st.cancels, []);
 });
 
-test("N1: with every setup key passed over, a key with no record of its own replays its 0.4.0 CPU fallback (key:cpu)", async () => {
-  const f = server({ cpuAliasAnyBody: true });
-  await allKeysGone(f, "seed");
-  // 0.4.0 ran this message's CPU fallback under "K-x:cpu" (keys ending in :cpu are refused
-  // since 0.4.1, so it is stored directly); "K-x" itself has no record.
-  const cpu = { id: `j${++f.st.n}` };
-  f.st.jobs.set(cpu.id, { id: cpu.id, status: "succeeded", image: "pytorch/pytorch:2.14.1-cuda12.6-cudnn9-runtime", key: "K-x:cpu" });
-  f.st.keys.set("K-x:cpu", { raw: '{"cpu":4}', id: cpu.id });
-  const mains = mainJobs(f).length;
-  const p0 = f.st.posts.length;
-  const b = await f.mk().run("python t.py", { gpuEnabled: true, packages: ["requests"], idempotencyKey: "K-x" });
-  // The probe was the only main POST: the server answered it from K-x:cpu.
-  assert.deepEqual(f.st.posts.slice(p0).filter((p) => !p.setup).map((p) => JSON.parse(p.raw).after), [["pgr-no-setup-job"]]);
-  assert.deepEqual([b.id, b.replayed, mainJobs(f).length], [cpu.id, true, mains]);
-  assert.equal(f.st.keys.has("K-x"), false);
-  assert.deepEqual(f.st.cancels, []);
+test("N1: a key this client only saw replayed, or stored more than 23 hours ago, gets setup_failed and no main POST", async () => {
+  const f = server();
+  const c = f.mk();
+  const a = await allKeysGone(f, "seen", GPU, f.mk());
+  // This client sees the key only as a replay (the record may be about to expire).
+  f.st.artifacts.push(...new Set(f.st.posts.filter((p) => p.setup).flatMap((p) => p.body.outputs.map((o) => o.artifact))));
+  const r = await c.submit(f.st.posts.find((p) => p.key === "seen").body, { idempotencyKey: "seen" });
+  assert.deepEqual([r.id, r.replayed], [a.id, true]);
+  f.st.artifacts.length = 0;
+  let posts = f.st.posts.length;
+  await assert.rejects(c.run("python t.py", { ...GPU, idempotencyKey: "seen" }), (e) => e.code === "setup_failed");
+  assert.equal(f.st.posts.slice(posts).filter((p) => !p.setup).length, 0);
+  // A key this client stored, once 23 hours have passed: the record may have expired.
+  const g = server();
+  const h = g.mk();
+  await allKeysGone(g, "old", GPU, h);
+  const now = performance.now;
+  try {
+    performance.now = () => now.call(performance) + 23 * 3600 * 1000 + 1000;
+    posts = g.st.posts.length;
+    await assert.rejects(h.run("python t.py", { ...GPU, idempotencyKey: "old" }), (e) => e.code === "setup_failed");
+    assert.equal(g.st.posts.slice(posts).filter((p) => !p.setup).length, 0);
+  } finally {
+    performance.now = now;
+  }
+  assert.deepEqual([f.st.cancels, g.st.cancels], [[], []]);
 });

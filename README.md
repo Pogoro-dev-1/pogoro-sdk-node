@@ -128,9 +128,10 @@ await invoke("my-tool --x", { image: "ghcr.io/me/tool:1.2" });      // your own 
   a GPU job may take up to 512 MiB packed; past that, build an image with them.
 - `gpu: true` means `gpu.s`; `"m"` and `"l"` ask for bigger GPUs. A GPU job
   takes its size from its class, so `cpu` and `ram_mb` are refused with it.
-  Any `jobClass` that starts with `gpu.` is a GPU class (the coordinator's
-  classes can grow beyond `GPU_CLASSES`; `isGpuClass` tells), so its packages
-  come from a setup job too.
+  The SDK builds GPU job bodies for the classes in `GPU_CLASSES` (`gpu.s`,
+  `gpu.m`, `gpu.l`). The coordinator's classes can grow, and every GPU class
+  starts with `gpu.`: `isGpuClass(job.class)` tells whether a job you read is
+  a GPU job.
 - The coordinator checks every image for known critical vulnerabilities and
   refuses one that fails; the error says why.
 
@@ -430,13 +431,15 @@ your project that later GPU jobs with the same packages reuse.
     submitting it: if none was stored under its key, the submit starts one and
     leaves it running. That is at most one setup job per package set in the
     idempotency window, since the key then names it.
-- When every setup key was passed over (`setup_failed`), a call with your own
-  `idempotencyKey` first checks whether the key names a job: it sends its body
-  waiting for `pgr-no-setup-job`, which is no job id. A key with a record
-  answers `IdempotencyKeyReused`; then the same resends as above follow (the CPU
-  fallback body in auto mode, the body without a setup job, then one per
-  passed-over setup job). A key with none is refused for that `after` and
-  stores nothing, and `setup_failed` is thrown.
+- When every setup key was passed over (`setup_failed`), nothing is sent for
+  the job, as in 0.4.1, unless the call has your own `idempotencyKey` and this
+  client stored a job under it (a new job, not a replay, in the last 23
+  hours), so the key surely has a record. Then the client resends to that key
+  the bodies the first call may have sent (the CPU fallback body in auto mode,
+  the body without a setup job, then one per passed-over setup job), each of
+  which only replays or is refused as reused, before it throws `setup_failed`.
+  A key this client does not know of is never sent a body here: one with no
+  record would make a job that cannot get its packages.
 - If none of them replays the job, the first `IdempotencyKeyReused` (or
   `setup_failed`) is thrown and the first job stands. A first job that waited
   for a setup job that failed or was cancelled can never run (the server

@@ -16,9 +16,10 @@ const INSTALLER_HOSTS = { pip: PYPI_HOSTS, npm: NPM_HOSTS };
 export const GPU_CLASSES = Object.freeze(["gpu.s", "gpu.m", "gpu.l"]);
 
 /**
- * Whether a job class is a GPU class. The coordinator's GPU classes are its own and can
- * grow, but every one starts with "gpu." (the same rule as the Python and Rust SDKs);
- * GPU_CLASSES lists the ones `gpu` takes.
+ * Whether a job's class (`job.class`, as the server answers it) is a GPU class: the
+ * coordinator's GPU classes can grow beyond GPU_CLASSES, but every one starts with "gpu."
+ * A helper for reading jobs only: the SDK builds and checks request bodies with
+ * GPU_CLASSES, as 0.4.1 does.
  */
 export function isGpuClass(jobClass) {
   return typeof jobClass === "string" && jobClass.startsWith("gpu.");
@@ -57,7 +58,7 @@ const rt = (id, title, image, installer = "", jobClass = "", packages = []) =>
     hosts: Object.freeze([...(INSTALLER_HOSTS[installer] ?? [])]),
     packages: Object.freeze([...packages]),
     jobClass,
-    gpu: isGpuClass(jobClass),
+    gpu: GPU_CLASSES.includes(jobClass),
   });
 
 // Every image is pinned to a version. The coordinator scans each image when a job
@@ -153,7 +154,7 @@ export function buildJob(command, { runtime, image, packages, gpu, installer, de
   const gclass = gpuClass(gpu);
   const fallback = Boolean(emulateGpu);
   if (fallback) {
-    if (gclass || isGpuClass(opts.class)) throw new RangeError("emulateGpu runs on CPUs; leave out gpu and the GPU jobClass");
+    if (gclass || GPU_CLASSES.includes(opts.class)) throw new RangeError("emulateGpu runs on CPUs; leave out gpu and the GPU jobClass");
     if (runtime != null && Object.hasOwn(RUNTIMES, runtime) && RUNTIMES[runtime].gpu) {
       if (runtime !== "pytorch") throw new RangeError(`the ${runtime} runtime needs a GPU; with emulateGpu use pytorch-cpu or your own image`);
       runtime = "pytorch-cpu";
@@ -183,7 +184,7 @@ export function buildJob(command, { runtime, image, packages, gpu, installer, de
 
   if (gclass) opts.class = gclass;
   else if (r?.jobClass && !explicitClass && !sized) opts.class = r.jobClass;
-  const isGpu = isGpuClass(opts.class);
+  const isGpu = GPU_CLASSES.includes(opts.class);
 
   let { argv, line } = argvOf(command);
   const base = r ? [...r.packages] : [];

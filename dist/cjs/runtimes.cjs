@@ -61,7 +61,7 @@ var rt = (id, title, image, installer = "", jobClass = "", packages = []) => Obj
   hosts: Object.freeze([...INSTALLER_HOSTS[installer] ?? []]),
   packages: Object.freeze([...packages]),
   jobClass,
-  gpu: isGpuClass(jobClass)
+  gpu: GPU_CLASSES.includes(jobClass)
 });
 var TABLE = [
   rt("python", "Python 3.13", "python:3.13-slim", "pip"),
@@ -142,7 +142,7 @@ function buildJob(command, { runtime, image, packages, gpu, installer, defaultRu
   const gclass = gpuClass(gpu);
   const fallback = Boolean(emulateGpu);
   if (fallback) {
-    if (gclass || isGpuClass(opts.class)) throw new RangeError("emulateGpu runs on CPUs; leave out gpu and the GPU jobClass");
+    if (gclass || GPU_CLASSES.includes(opts.class)) throw new RangeError("emulateGpu runs on CPUs; leave out gpu and the GPU jobClass");
     if (runtime != null && Object.hasOwn(RUNTIMES, runtime) && RUNTIMES[runtime].gpu) {
       if (runtime !== "pytorch") throw new RangeError(`the ${runtime} runtime needs a GPU; with emulateGpu use pytorch-cpu or your own image`);
       runtime = "pytorch-cpu";
@@ -170,7 +170,7 @@ function buildJob(command, { runtime, image, packages, gpu, installer, defaultRu
   }
   if (gclass) opts.class = gclass;
   else if (r?.jobClass && !explicitClass && !sized) opts.class = r.jobClass;
-  const isGpu = isGpuClass(opts.class);
+  const isGpu = GPU_CLASSES.includes(opts.class);
   let { argv, line } = argvOf(command);
   const base = r ? [...r.packages] : [];
   const all = [...base, ...pkgs.filter((p) => !base.includes(p))];

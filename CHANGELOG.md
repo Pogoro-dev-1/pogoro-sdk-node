@@ -2,10 +2,9 @@
 
 ## 0.4.2 (2026-12-22)
 
-A patch release; the API changes only by addition. Main-job request bodies are
-byte for byte those of 0.4.1 for the same inputs (so a redelivery replays). The one
-change is for a `jobClass` that starts with `gpu.` but is not in `GPU_CLASSES`
-(below): calls 0.4.1 refused now send a body, and one it sent now throws.
+A patch release; the API changes only by addition (`isGpuClass`). Request bodies are
+byte for byte those of 0.4.1 for the same inputs, for every `jobClass` (so a
+redelivery replays); 0.4.2 throws nothing new when it builds or checks a body.
 
 ### Fixed
 
@@ -15,18 +14,19 @@ change is for a `jobClass` that starts with `gpu.` but is not in `GPU_CLASSES`
   `IdempotencyKeyReused`; 0.4.2 also resends the body waiting for each failed or
   cancelled setup job the lookup passed over, so the redelivery returns the first
   job (as the Python SDK 0.5.1 does). That holds whether the packages are missing
-  at the redelivery or were stored since by a later setup job. At most one resend
-  per setup key; the key has a record, so each resend only replays or is refused
-  as reused.
-- **Every setup key used up no longer hides your first job.** When all three setup
-  keys of a package set were passed over (`setup_failed`), a call with your own
-  `idempotencyKey` now looks for the job that key names before it throws: it sends
-  its body waiting for `pgr-no-setup-job`, which is no job id. A key with a record
-  answers `IdempotencyKeyReused`, and the usual resends follow (CPU fallback body
-  in auto mode, the body without a setup job, then one per passed-over setup job:
-  at most 6 job POSTs). A key with no record is refused for that `after`, which stores
-  nothing, and `setup_failed` is thrown as before. Calls without your own key are
-  unchanged.
+  at the redelivery or were stored since by a later setup job. These resends follow
+  an `IdempotencyKeyReused` answer, so the key has a record: each only replays or
+  is refused as reused. At most one resend per setup key.
+- **Every setup key used up, on the client that stored the job.** When all three
+  setup keys of a package set were passed over (`setup_failed`) and this client
+  stored a job under the call's own `idempotencyKey` (a new job, not a replay, in
+  the last 23 hours), the key surely has a record, so the client first resends to
+  it the bodies the first call may have sent: the CPU fallback body in auto mode,
+  the body without a setup job, then one per passed-over setup job (at most 5 job
+  POSTs). Each only replays or is refused as reused; if none replays,
+  `setup_failed` is thrown. In every other case (no key of your own, another
+  client or process, a key this client only saw replayed) `setup_failed` is thrown
+  with no job POST, as in 0.4.1.
 - **The `setup_failed` message describes every setup key**: how many setup jobs
   ended without installing the packages, how many succeeded but lost them since,
   and how many keys another body holds, then the last setup job's id (still
@@ -35,20 +35,15 @@ change is for a `jobClass` that starts with `gpu.` but is not in `GPU_CLASSES`
 - **A setup job that is lost or preempted is used.** The server queues those jobs
   again, so a replayed setup job in either state is waited for like a queued one;
   0.4.1 read them as dead and moved to the next setup key.
-- **Any class that starts with `gpu.` is a GPU class.** The coordinator's GPU classes
-  can grow; 0.4.1 knew only `gpu.s`, `gpu.m` and `gpu.l`. For such a `jobClass`
-  (say `"gpu.xl"`):
-  - with `packages`, it gets them from a setup job like any GPU job. 0.4.1 refused
-    the call on the `pytorch` runtime ("cannot install packages"), or with your own
-    image and `installer` built a body that installs them with pip when it starts,
-    which a GPU job (no network) cannot;
-  - with `gpuEnabled: true`, it runs as a GPU job on the `pytorch` runtime. 0.4.1
-    threw `RangeError` ("gpu asks for gpu.s but jobClass is ...");
-  - with `emulateGpu: true`, it throws `RangeError` ("emulateGpu runs on CPUs"),
-    as `gpu.s` does. 0.4.1 sent a CPU-sized body with that GPU class.
-  Without these options the body is the same as 0.4.1's.
-  `isGpuClass(jobClass)` is new and exported; `GPU_CLASSES` and the `gpu` option
-  (`true`, `"s"`, `"m"`, `"l"`) are unchanged.
+
+### Added
+
+- `isGpuClass(jobClass)`: whether a job's class, as the server answers it, is a GPU
+  class (every one starts with `gpu.`; the coordinator's classes can grow beyond
+  `GPU_CLASSES`). It is for reading jobs only: the SDK still builds and checks
+  request bodies with `GPU_CLASSES`, so a `jobClass` outside it (say `"gpu.xl"`) is
+  handled exactly as in 0.4.1. `GPU_CLASSES` and the `gpu` option (`true`, `"s"`,
+  `"m"`, `"l"`) are unchanged.
 
 ### Docs
 
