@@ -433,8 +433,9 @@ your project that later GPU jobs with the same packages reuse.
     idempotency window, since the key then names it.
 - When every setup key was passed over (`setup_failed`), nothing is sent for
   the job, as in 0.4.1, unless the call has your own `idempotencyKey` and this
-  client stored a job under it (a new job, not a replay, in the last 23
-  hours), so the key surely has a record. Then the client resends to that key
+  client stored a job under it (a new job, not a replay, less than 23 hours
+  before the first resend, by the wall clock and by the monotonic clock), so
+  the key surely has a record. Then the client resends to that key
   the bodies the first call may have sent (the CPU fallback body in auto mode,
   the body without a setup job, then one per passed-over setup job), each of
   which only replays or is refused as reused, before it throws `setup_failed`.

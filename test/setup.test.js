@@ -789,3 +789,53 @@ test("N1: a key this client only saw replayed, or stored more than 23 hours ago,
   assert.deepEqual(await later(22 * 3600 * 1000, "recent"), [true, 2, 0]);
   assert.deepEqual(f.st.cancels, []);
 });
+
+test("N1: the key's record is checked again just before the first resend, not only when the call starts", async () => {
+  // Both clocks are moved forward by `skew` ms. performance.now is read-only on Node 18's
+  // performance object: shadow it with an own property, then put it back.
+  const H = 3600 * 1000;
+  let skew = 0;
+  const wall = Date.now;
+  const own = Object.getOwnPropertyDescriptor(performance, "now");
+  const mono = performance.now.bind(performance);
+  Date.now = () => wall() + skew;
+  Object.defineProperty(performance, "now", { value: () => mono() + skew, configurable: true, writable: true });
+  // K is stored at 0; the redelivery starts at 22.5 hours, and `pause` passes while the call
+  // waits: during its first GET /artifacts (a machine asleep), or in onEstimate.
+  const redeliver = async (opts, pause, { onEstimate = false } = {}) => {
+    skew = 0;
+    let armed = false;
+    const wait = () => { if (armed) { skew += pause; armed = false; } };
+    const f = server({ pre: (r) => { if (!onEstimate && r.m === "GET" && r.p === "/artifacts") wait(); return null; } });
+    const c = f.mk();
+    // resources: "auto" keeps a job that installs packages on CPUs, but takes a GPU for CUDA
+    // code whose library (CuPy) a setup job installs.
+    const sources = { "t.py": "import torch\nimport cupy\nx = torch.zeros(1).cuda()\n" };
+    const call = onEstimate ? { gpuEnabled: true, resources: "auto", sources, onEstimate: () => { wait(); return true; } } : opts;
+    const a = await allKeysGone(f, "late", call, c);
+    skew = 22.5 * H;
+    armed = true;
+    const [mains, posts] = [mainJobs(f).length, f.st.posts.length];
+    const out = await c.run("python t.py", { ...call, idempotencyKey: "late" }).then((j) => (j.id === a.id && j.replayed ? "replayed" : j.id), (e) => e.code);
+    return [out, f.st.posts.slice(posts).filter((p) => !p.setup).length, mainJobs(f).length - mains, f.st.cancels.length];
+  };
+  const AUTO = { gpuEnabled: true, packages: ["requests"] };
+  try {
+    // Over 23 hours by the time of the resend: setup_failed and not one main POST.
+    assert.deepEqual(await redeliver(GPU, 2 * H), ["setup_failed", 0, 0, 0]);
+    assert.deepEqual(await redeliver(AUTO, 2 * H), ["setup_failed", 0, 0, 0]);
+    assert.deepEqual(await redeliver(AUTO, 2 * H, { onEstimate: true }), ["setup_failed", 0, 0, 0]);
+    // Still inside the window: the first job is replayed, and no job is made.
+    const [gpu, gpuPosts] = await redeliver(GPU, 5 * 60 * 1000);
+    assert.equal(gpu, "replayed");
+    assert.ok(gpuPosts > 0);
+    for (const o of [[AUTO, {}], [AUTO, { onEstimate: true }]]) {
+      const [out, , made, cancels] = await redeliver(o[0], 5 * 60 * 1000, o[1]);
+      assert.deepEqual([out, made, cancels], ["replayed", 0, 0]);
+    }
+  } finally {
+    Date.now = wall;
+    if (own) Object.defineProperty(performance, "now", own);
+    else delete performance.now;
+  }
+});

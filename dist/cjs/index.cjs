@@ -3802,9 +3802,12 @@ var Client = class {
    * resend goes only to that key, so it replays or is refused as reused, and never makes a
    * job: the CPU fallback body (auto mode), then #resendPassedOver. When none of them
    * replays the job, the setup_failed error is thrown. At most 1 + 1 + SETUP_KEY_TRIES POSTs.
+   * The key's record is checked again here, just before the first resend: the call may have
+   * waited a long time since #run checked it (onEstimate, or a machine asleep during a read).
    */
   async #afterSetupFailed(ready, key, ctx, cpuReplay) {
     const e = ready.setupFailed;
+    if (!(ctx.ownKey && this.#keyHasRecord(key))) throw e;
     if (cpuReplay) {
       const job2 = await cpuReplay();
       if (job2) return job2;

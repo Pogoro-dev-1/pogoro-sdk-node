@@ -19,12 +19,13 @@ redelivery replays); 0.4.2 throws nothing new when it builds or checks a body.
   is refused as reused. At most one resend per setup key.
 - **Every setup key used up, on the client that stored the job.** When all three
   setup keys of a package set were passed over (`setup_failed`) and this client
-  stored a job under the call's own `idempotencyKey` (a new job, not a replay, in
-  the last 23 hours), the key surely has a record, so the client first resends to
-  it the bodies the first call may have sent: the CPU fallback body in auto mode,
-  the body without a setup job, then one per passed-over setup job (at most 5 job
-  POSTs). Each only replays or is refused as reused; if none replays,
-  `setup_failed` is thrown. In every other case (no key of your own, another
+  stored a job under the call's own `idempotencyKey` (a new job, not a replay, less
+  than 23 hours before the first resend, by the wall clock and by the monotonic
+  clock, both read again just before it), the key surely has a record, so the
+  client first resends to it the bodies the first call may have sent: the CPU
+  fallback body in auto mode, the body without a setup job, then one per
+  passed-over setup job (at most 5 job POSTs). Each only replays or is refused
+  as reused; if none replays, `setup_failed` is thrown. In every other case (no key of your own, another
   client or process, a key this client only saw replayed) `setup_failed` is thrown
   with no job POST, as in 0.4.1.
 - **The `setup_failed` message describes every setup key**: how many setup jobs
