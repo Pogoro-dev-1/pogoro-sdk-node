@@ -770,14 +770,17 @@ test("N1: a key this client only saw replayed, or stored more than 23 hours ago,
   const g = server();
   const h = g.mk();
   await allKeysGone(g, "old", GPU, h);
-  const now = performance.now;
+  // performance.now is read-only on Node 18's performance object: shadow it, then put it back.
+  const own = Object.getOwnPropertyDescriptor(performance, "now");
+  const now = performance.now.bind(performance);
   try {
-    performance.now = () => now.call(performance) + 23 * 3600 * 1000 + 1000;
+    Object.defineProperty(performance, "now", { value: () => now() + 23 * 3600 * 1000 + 1000, configurable: true, writable: true });
     posts = g.st.posts.length;
     await assert.rejects(h.run("python t.py", { ...GPU, idempotencyKey: "old" }), (e) => e.code === "setup_failed");
     assert.equal(g.st.posts.slice(posts).filter((p) => !p.setup).length, 0);
   } finally {
-    performance.now = now;
+    if (own) Object.defineProperty(performance, "now", own);
+    else delete performance.now;
   }
   assert.deepEqual([f.st.cancels, g.st.cancels], [[], []]);
 });
