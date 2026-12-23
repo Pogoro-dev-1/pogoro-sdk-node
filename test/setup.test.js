@@ -763,24 +763,29 @@ test("N1: a key this client only saw replayed, or stored more than 23 hours ago,
   const r = await c.submit(f.st.posts.find((p) => p.key === "seen").body, { idempotencyKey: "seen" });
   assert.deepEqual([r.id, r.replayed], [a.id, true]);
   f.st.artifacts.length = 0;
-  let posts = f.st.posts.length;
+  const posts = f.st.posts.length;
   await assert.rejects(c.run("python t.py", { ...GPU, idempotencyKey: "seen" }), (e) => e.code === "setup_failed");
   assert.equal(f.st.posts.slice(posts).filter((p) => !p.setup).length, 0);
-  // A key this client stored, once 23 hours have passed: the record may have expired.
-  const g = server();
-  const h = g.mk();
-  await allKeysGone(g, "old", GPU, h);
-  // performance.now is read-only on Node 18's performance object: shadow it, then put it back.
-  const own = Object.getOwnPropertyDescriptor(performance, "now");
-  const now = performance.now.bind(performance);
-  try {
-    Object.defineProperty(performance, "now", { value: () => now() + 23 * 3600 * 1000 + 1000, configurable: true, writable: true });
-    posts = g.st.posts.length;
-    await assert.rejects(h.run("python t.py", { ...GPU, idempotencyKey: "old" }), (e) => e.code === "setup_failed");
-    assert.equal(g.st.posts.slice(posts).filter((p) => !p.setup).length, 0);
-  } finally {
-    if (own) Object.defineProperty(performance, "now", own);
-    else delete performance.now;
-  }
-  assert.deepEqual([f.st.cancels, g.st.cancels], [[], []]);
+  // A key this client stored, 23 hours later by the wall clock (the server's), whatever the
+  // monotonic clock says (it may stop while the machine sleeps): the record may have expired.
+  const now = Date.now;
+  const later = async (ms, key) => {
+    const g = server();
+    const h = g.mk();
+    await allKeysGone(g, key, GPU, h);
+    Date.now = () => now() + ms;
+    try {
+      const posts = g.st.posts.length;
+      const out = await h.run("python t.py", { ...GPU, idempotencyKey: key }).then((j) => j.replayed, (e) => e.code);
+      return [out, g.st.posts.slice(posts).filter((p) => !p.setup).length, g.st.cancels.length];
+    } finally {
+      Date.now = now;
+    }
+  };
+  assert.deepEqual(await later(23 * 3600 * 1000 + 1000, "old"), ["setup_failed", 0, 0]);
+  // The wall clock set back: how long it has been is unknown, so the same.
+  assert.deepEqual(await later(-60 * 1000, "back"), ["setup_failed", 0, 0]);
+  // Within the window the key's first job is replayed.
+  assert.deepEqual(await later(22 * 3600 * 1000, "recent"), [true, 2, 0]);
+  assert.deepEqual(f.st.cancels, []);
 });

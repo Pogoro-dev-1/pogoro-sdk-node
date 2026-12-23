@@ -1097,8 +1097,8 @@ export class Client {
   #setups = new Map();
 
   // Your own idempotency keys this client stored a job under (a new job, not a replay),
-  // each with the time (performance.now() seconds) until which the server surely still
-  // holds the record. At most KNOWN_KEYS_MAX, the oldest dropped first.
+  // each with when: `wall` (Date.now() ms) and `mono` (performance.now() ms). At most
+  // KNOWN_KEYS_MAX, the oldest dropped first.
   #knownKeys = new Map();
 
   /** Note that `job`, the answer to a submit with your own `key`, may be its first record. */
@@ -1106,18 +1106,22 @@ export class Client {
     // A replay's record may be close to expiring: only a new job dates it.
     if (!job || job.replayed) return;
     this.#knownKeys.delete(key);
-    this.#knownKeys.set(key, performance.now() / 1000 + KNOWN_KEY_TTL_S);
+    this.#knownKeys.set(key, { wall: Date.now(), mono: performance.now() });
     while (this.#knownKeys.size > KNOWN_KEYS_MAX) this.#knownKeys.delete(this.#knownKeys.keys().next().value);
   }
 
   /**
-   * Whether this client stored a job under `key` within the idempotency window, so a
-   * POST with it can only replay or be refused as reused.
+   * Whether this client stored a job under `key` within KNOWN_KEY_TTL_S, so the server
+   * still holds its record and a POST with it can only replay or be refused as reused.
+   * Both clocks must agree: the server's window runs on wall time, which the monotonic
+   * clock may fall behind (it can stop while the machine sleeps), and the wall clock can
+   * be set back.
    */
   #keyHasRecord(key) {
-    const until = this.#knownKeys.get(key);
-    if (until === undefined) return false;
-    if (performance.now() / 1000 < until) return true;
+    const at = this.#knownKeys.get(key);
+    if (at === undefined) return false;
+    const ttl = KNOWN_KEY_TTL_S * 1000, wall = Date.now() - at.wall, mono = performance.now() - at.mono;
+    if (wall >= 0 && wall < ttl && mono < ttl) return true;
     this.#knownKeys.delete(key);
     return false;
   }
