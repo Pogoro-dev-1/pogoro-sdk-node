@@ -28,6 +28,7 @@ __export(runtimes_exports, {
   accelShim: () => accelShim,
   buildJob: () => buildJob,
   getRuntime: () => getRuntime,
+  isGpuClass: () => isGpuClass,
   runtimeIds: () => runtimeIds,
   shellQuote: () => shellQuote
 });
@@ -41,6 +42,9 @@ var PYPI_HOSTS = Object.freeze(["pypi.org", "files.pythonhosted.org"]);
 var NPM_HOSTS = ["registry.npmjs.org"];
 var INSTALLER_HOSTS = { pip: PYPI_HOSTS, npm: NPM_HOSTS };
 var GPU_CLASSES = Object.freeze(["gpu.s", "gpu.m", "gpu.l"]);
+function isGpuClass(jobClass) {
+  return typeof jobClass === "string" && jobClass.startsWith("gpu.");
+}
 var ACCEL_DIR = "/tmp/pgr-accel";
 var ACCEL_PREFIX = "{ mkdir -p " + ACCEL_DIR + ` && printf '%s' "$PGR_ACCEL_SHIM" | base64 -d | gunzip > ` + ACCEL_DIR + '/sitecustomize.py && export PYTHONPATH="' + ACCEL_DIR + "${PYTHONPATH:+:$PYTHONPATH}\"; } || echo 'pogoro: the CUDA fallback could not be installed' >&2; unset PGR_ACCEL_SHIM; ";
 function accelShim() {
@@ -57,7 +61,7 @@ var rt = (id, title, image, installer = "", jobClass = "", packages = []) => Obj
   hosts: Object.freeze([...INSTALLER_HOSTS[installer] ?? []]),
   packages: Object.freeze([...packages]),
   jobClass,
-  gpu: GPU_CLASSES.includes(jobClass)
+  gpu: isGpuClass(jobClass)
 });
 var TABLE = [
   rt("python", "Python 3.13", "python:3.13-slim", "pip"),
@@ -138,7 +142,7 @@ function buildJob(command, { runtime, image, packages, gpu, installer, defaultRu
   const gclass = gpuClass(gpu);
   const fallback = Boolean(emulateGpu);
   if (fallback) {
-    if (gclass || GPU_CLASSES.includes(opts.class)) throw new RangeError("emulateGpu runs on CPUs; leave out gpu and the GPU jobClass");
+    if (gclass || isGpuClass(opts.class)) throw new RangeError("emulateGpu runs on CPUs; leave out gpu and the GPU jobClass");
     if (runtime != null && Object.hasOwn(RUNTIMES, runtime) && RUNTIMES[runtime].gpu) {
       if (runtime !== "pytorch") throw new RangeError(`the ${runtime} runtime needs a GPU; with emulateGpu use pytorch-cpu or your own image`);
       runtime = "pytorch-cpu";
@@ -166,7 +170,7 @@ function buildJob(command, { runtime, image, packages, gpu, installer, defaultRu
   }
   if (gclass) opts.class = gclass;
   else if (r?.jobClass && !explicitClass && !sized) opts.class = r.jobClass;
-  const isGpu = GPU_CLASSES.includes(opts.class);
+  const isGpu = isGpuClass(opts.class);
   let { argv, line } = argvOf(command);
   const base = r ? [...r.packages] : [];
   const all = [...base, ...pkgs.filter((p) => !base.includes(p))];
@@ -204,6 +208,7 @@ function buildJob(command, { runtime, image, packages, gpu, installer, defaultRu
   accelShim,
   buildJob,
   getRuntime,
+  isGpuClass,
   runtimeIds,
   shellQuote
 });

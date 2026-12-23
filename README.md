@@ -128,6 +128,9 @@ await invoke("my-tool --x", { image: "ghcr.io/me/tool:1.2" });      // your own 
   a GPU job may take up to 512 MiB packed; past that, build an image with them.
 - `gpu: true` means `gpu.s`; `"m"` and `"l"` ask for bigger GPUs. A GPU job
   takes its size from its class, so `cpu` and `ram_mb` are refused with it.
+  Any `jobClass` that starts with `gpu.` is a GPU class (the coordinator's
+  classes can grow beyond `GPU_CLASSES`; `isGpuClass` tells), so its packages
+  come from a setup job too.
 - The coordinator checks every image for known critical vulnerabilities and
   refuses one that fails; the error says why.
 
@@ -400,11 +403,14 @@ your project that later GPU jobs with the same packages reuse.
   strings, whole numbers up to 2^53, booleans, null, arrays and plain
   objects, and throws on anything else). Your own keys may not start with
   `pgr-setup:`.
-- A setup job that answers as a replay is checked first. Queued, running or
-  succeeded (with its packages still stored) is used. If it failed, was cancelled or is gone, the next key is
+- A setup job that answers as a replay is checked first. Queued, running,
+  lost or preempted (the server queues those two again) or succeeded (with its
+  packages still stored) is used. If it failed, was cancelled or is gone, the next key is
   tried (`:2`, then `:3`); after that the call throws `PogoroError` with code
   `setup_failed`, naming the last setup job (`details.job_id`); its message
-  says when that job succeeded but its packages are gone. A status read
+  says how many setup jobs ended without installing the packages and how many
+  succeeded but lost them since. Those keys stay used until they expire (24
+  hours): change the package set to try again sooner. A status read
   that keeps failing is thrown, not guessed. A `/get` answer with no URL for a
   package artifact is retried like a failed read, then thrown (code `decode`).
 - A retry with your own `idempotencyKey` replays the first job, however the
@@ -414,20 +420,29 @@ your project that later GPU jobs with the same packages reuse.
   - in auto mode, the CPU fallback body (the first call ran on CPUs);
   - when this body waits for a setup job, the same body without it (the
     packages were stored when the first call ran), then the body that waits
-    for each setup job the lookup passed over because its packages are gone
-    since (the first call waited for it);
+    for each setup job the lookup passed over (the first call waited for it):
+    one that failed or was cancelled, or one that succeeded but whose packages
+    are gone since;
   - when it does not, the body that waits for the setup job of these packages
     (the first call ran before they were stored, one that has since succeeded
-    included). The API has no lookup by key, so finding that setup job means
+    included), then the body that waits for each setup job of theirs that
+    failed or was cancelled before it. The API has no lookup by key, so finding that setup job means
     submitting it: if none was stored under its key, the submit starts one and
     leaves it running. That is at most one setup job per package set in the
     idempotency window, since the key then names it.
-- If none of them replays the job, the first `IdempotencyKeyReused` is thrown
-  and the first job stands. That happens when the first job waited for a setup
-  job that failed or was cancelled: that job can never run, and a retry with
-  the same key gets `IdempotencyKeyReused` each time; submit it again under a
-  new key. It also happens for a GPU job with packages that 0.4.0 stored (see
-  the CHANGELOG).
+- When every setup key was passed over (`setup_failed`), a call with your own
+  `idempotencyKey` first checks whether the key names a job: it sends its body
+  waiting for `pgr-no-setup-job`, which is no job id. A key with a record
+  answers `IdempotencyKeyReused`; then the same resends as above follow (the CPU
+  fallback body in auto mode, the body without a setup job, then one per
+  passed-over setup job). A key with none is refused for that `after` and
+  stores nothing, and `setup_failed` is thrown.
+- If none of them replays the job, the first `IdempotencyKeyReused` (or
+  `setup_failed`) is thrown and the first job stands. A first job that waited
+  for a setup job that failed or was cancelled can never run (the server
+  cancels it); the retry returns it, and you submit it again under a new key.
+  A GPU job with packages that 0.4.0 stored also ends this way (see the
+  CHANGELOG).
 - Whether the packages are stored is decided only on a clear answer: not
   listed, a 404 for the artifact's URL, or a 404 (or S3's `NoSuchKey`) from
   storage. A failure that may pass (a 5xx, a 429, no answer) is retried like
@@ -609,9 +624,10 @@ pass it by one read's worth before it is cancelled; it throws `BudgetExceeded`.
 - A wait ends near its `timeout`: each read gets at most the time left (the
   first read is always made, and given at least a second), and the cancel
   after a timeout gets the time left or 2 seconds, whichever is longer. `invoke` checks its `signal` before each submit, so an early abort
-  submits nothing. A setup lookup is shared by the calls that need the same
-  packages: one that is already under way when a call aborts goes on for the
-  others, and may still submit its setup job.
+  submits nothing. A call aborted while its setup lookup is under way leaves at
+  once, but the lookup goes on and may still submit the setup job (left to
+  run), even when that call is the only one that needed it. The lookup is
+  shared by the calls that need the same packages.
 - A failed status read never cancels a job. A dropped connection, a timeout, an
   answer that cannot be read, a 429 or a 5xx is retried at the next poll, with
   backoff, until the wait's `timeout`. Any other failed read (401, 403, 404) is

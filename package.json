@@ -1,6 +1,6 @@
 {
   "name": "pogoro",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Node SDK for Pogoro: run commands and JavaScript functions on remote CPUs and GPUs with one call.",
   "type": "module",
   "license": "Apache-2.0",

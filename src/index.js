@@ -4,19 +4,19 @@
 // built-ins are reached through platform.js, only by the features that read files.
 import { builtin, needBuiltin, processEnv, randomHex, sha256Async, sha256Base64Async, utf8Length } from "./platform.js";
 import { sha256Hex } from "./sha256.js";
-import { buildJob, GPU_CLASSES, RUNTIMES } from "./runtimes.js";
+import { buildJob, isGpuClass, RUNTIMES } from "./runtimes.js";
 import { infer as inferAuto, estimate as estimateAuto, describe as describeAuto } from "./auto.js";
 import * as cudaLibs from "./cuda_libs.js";
 import * as gpuSetup from "./gpu_setup.js";
 import * as relay from "./relay.js";
 
-export { RUNTIMES, GPU_CLASSES, ACCEL_DIR, PYPI_HOSTS, runtimeIds, getRuntime, buildJob, shellQuote, accelShim, accelEnv } from "./runtimes.js";
+export { RUNTIMES, GPU_CLASSES, isGpuClass, ACCEL_DIR, PYPI_HOSTS, runtimeIds, getRuntime, buildJob, shellQuote, accelShim, accelEnv } from "./runtimes.js";
 export { infer as inferAuto, estimate as estimateAuto, describe as describeAuto } from "./auto.js";
 export { part, myShare, shareBounds } from "./parts.js";
 export { cudaLibs, gpuSetup };
 export { verifyRelayList, RelayError, PUBLIC_KEYS_ENV as RELAY_PUBLIC_KEYS_ENV } from "./relay.js";
 
-export const VERSION = "0.4.1";
+export const VERSION = "0.4.2";
 export const PRODUCTION_COORDINATOR = "https://pogoro.net";
 export const TERMINAL_STATUSES = new Set(["succeeded", "failed", "cancelled", "lost", "preempted"]);
 const RETRY_STATUSES = new Set([429, 502, 503, 504]);
@@ -650,7 +650,7 @@ export class Client {
       const plan = planFor(mode);
       await confirmEstimate(plan, onEstimate);
       const body = split({ ...plan.submit.body });
-      if (!GPU_CLASSES.includes(body.class)) {
+      if (!isGpuClass(body.class)) {
         if (mode === "cpu" || plan.reasons.includes("cuda_fallback")) refuseCpu(libs);
         return this.#submit(body, "", { key, signal: ctx.signal });
       }
@@ -674,18 +674,18 @@ export class Client {
       if (m === "gpu") {
         // GPU mode is for PyTorch code: a GPU job on the pytorch runtime unless one is named.
         opts = { ...opts };
-        if ((opts.gpu == null || opts.gpu === false) && !GPU_CLASSES.includes(opts.jobClass ?? opts.class)) opts.gpu = true;
+        if ((opts.gpu == null || opts.gpu === false) && !isGpuClass(opts.jobClass ?? opts.class)) opts.gpu = true;
         if (opts.runtime == null && opts.image == null && opts.installer == null) opts.runtime = "pytorch";
       }
       // A GPU job gets its packages from a setup job (it has no network).
       const { packages, ...noPackages } = opts;
       let p = this.prepare(command, { ...noPackages, emulateGpu: m === "cpu" });
-      if (!GPU_CLASSES.includes(p.options.class) && packages?.length) p = this.prepare(command, { ...opts, emulateGpu: m === "cpu" });
+      if (!isGpuClass(p.options.class) && packages?.length) p = this.prepare(command, { ...opts, emulateGpu: m === "cpu" });
       return split({ ...p.options, image: p.image, command: p.command });
     };
     const ready = async (m) => {
       const body = await bodyFor(m);
-      if (GPU_CLASSES.includes(body.class)) return this.#withPackages(body, plain.packages, libs, plain.image, ctx.signal);
+      if (isGpuClass(body.class)) return this.#withPackages(body, plain.packages, libs, plain.image, ctx.signal);
       return [body, ""];
     };
     if (mode === "auto") {
@@ -959,15 +959,20 @@ export class Client {
    * the key (a key with a record only replays or is refused as reused):
    * - `cpuReplay` (auto mode): the CPU fallback body, for a job that ran on CPUs.
    * - Sent waiting for a setup job: the same body without it, for a job sent when the
-   *   packages were stored.
+   *   packages were stored, then the body waiting for each setup job the lookup passed
+   *   over (see #resendPassedOver).
    * - Sent without one (the packages are stored): the setup key replays the id of the
    *   setup job an earlier call waited for (one that succeeded too), and the body that
-   *   waits for it is sent. The API has no lookup by key, so this submits the setup
+   *   waits for it is sent, then the body that waits for each failed or cancelled setup
+   *   job passed over on the way. The API has no lookup by key, so this submits the setup
    *   job: if none was stored under its key, that makes one, left running (at most one
    *   per package set in the idempotency window, since the key then names it).
+   * - No setup job to wait for (every setup key passed over: `setup_failed`): the same
+   *   resends as the second case, once the key is known to have a record (see #afterSetupFailed).
    * When none of them replays the job, the first error is thrown.
    */
   async #submitReady(ready, key, ctx, cpuReplay = null) {
+    if (ready.setupFailed) return this.#afterSetupFailed(ready, key, ctx, cpuReplay);
     try {
       return await this.#submit(ready[0], ready[1], { key, signal: ctx.signal });
     } catch (e) {
@@ -978,31 +983,20 @@ export class Client {
       }
       if (!ctx.ownKey) throw e;
       if (ready[1] && ready.withoutSetup) {
-        try {
-          return await this.#submit(ready.withoutSetup(), "", { key, signal: ctx.signal });
-        } catch (r) {
-          if (!isKeyReused(r)) throw r;
-        }
-        // An earlier call may have waited for a setup job this lookup passed over (it
-        // succeeded, but its packages are gone since). The key has a record, so a resend
-        // only replays: it cannot make a job.
-        for (const id of ready.skippedSetups ?? []) {
-          try {
-            return await this.#submit(ready.retryWithSetup(id), id, { key, signal: ctx.signal });
-          } catch (r) {
-            if (!(r instanceof PogoroError && r.status === 422)) throw r;
-          }
-        }
+        const job = await this.#resendPassedOver(ready, key, ctx);
+        if (job) return job;
         throw e;
       }
       if (!ready[1] && ready.retryWithSetup) {
-        const { id } = await this.#findSetup(ready.setupBody, { replayOnly: true, signal: ctx.signal });
-        if (!id) throw e;
-        try {
-          return await this.#submit(ready.retryWithSetup(id), id, { key, signal: ctx.signal });
-        } catch (r) {
-          if (isKeyReused(r)) throw e;
-          throw r;
+        // The live setup job's id first, then each failed or cancelled one passed over on
+        // the way (the earlier call may have been sent before it died): at most SETUP_KEY_TRIES.
+        const { id, skipped } = await this.#findSetup(ready.setupBody, { replayOnly: true, signal: ctx.signal });
+        for (const s of id ? [id, ...skipped] : skipped) {
+          try {
+            return await this.#submit(ready.retryWithSetup(s), s, { key, signal: ctx.signal });
+          } catch (r) {
+            if (!isKeyReused(r)) throw r;
+          }
         }
       }
       throw e;
@@ -1010,9 +1004,74 @@ export class Client {
   }
 
   /**
+   * The resends for a key known to have a record (each POST replays or is refused as
+   * reused; none can make a job): the body without a setup job, then the body that waits
+   * for each setup job the lookup passed over (failed, cancelled, gone, or succeeded with
+   * its packages deleted since), which an earlier call may have waited for. At most
+   * 1 + SETUP_KEY_TRIES POSTs. The job, or null.
+   */
+  async #resendPassedOver(ready, key, ctx) {
+    try {
+      return await this.#submit(ready.withoutSetup(), "", { key, signal: ctx.signal });
+    } catch (r) {
+      if (!isKeyReused(r)) throw r;
+    }
+    for (const id of ready.skippedSetups) {
+      try {
+        return await this.#submit(ready.retryWithSetup(id), id, { key, signal: ctx.signal });
+      } catch (r) {
+        if (!(r instanceof PogoroError && r.status === 422)) throw r;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Every setup key was passed over (`ready.setupFailed`, a `setup_failed` error), but with
+   * your own key an earlier call may have stored its job, waiting for one of those setup
+   * jobs or for none. Its bodies are resent only once the key is known to have a record: a
+   * key with none would make a job from them that cannot get its packages. The proof is
+   * this body waiting for NO_JOB_ID, which is no job id: the server checks the key before
+   * the body, so a key with a record answers IdempotencyKeyReused, and one with none is
+   * refused (an unknown `after` id), which stores nothing. Then, as after any reused key:
+   * the CPU fallback body (auto mode) and #resendPassedOver. Otherwise, or when none of
+   * them replays the job, the setup_failed error is thrown. At most 2 + 1 + SETUP_KEY_TRIES
+   * POSTs.
+   */
+  async #afterSetupFailed(ready, key, ctx, cpuReplay) {
+    const e = ready.setupFailed;
+    if (!ctx.ownKey) throw e;
+    let probe;
+    try {
+      probe = await this.#submit(ready.retryWithSetup(NO_JOB_ID), "", { key, signal: ctx.signal });
+    } catch (r) {
+      if (!(r instanceof PogoroError)) throw r; // an abort, say
+      if (!isKeyReused(r)) throw e; // no record (or no clear answer): nothing to replay
+    }
+    if (probe) {
+      // A replay: the job stored under the key's CPU fallback key (0.4.0), which the server
+      // gives for a key with no record of its own; never a job made from the probe itself.
+      if (probe.replayed && !(probe.after ?? []).includes(NO_JOB_ID)) return probe;
+      if (probe.replayed) throw e;
+      // A server that took an `after` that is no job id: the job can never get its packages.
+      await this.cancel(probe.id).catch(() => {});
+      throw e;
+    }
+    if (cpuReplay) {
+      const job = await cpuReplay();
+      if (job) return job;
+    }
+    const job = await this.#resendPassedOver(ready, key, ctx);
+    if (job) return job;
+    throw e;
+  }
+
+  /**
    * `[body, setup job id]`: a GPU job's body with its packages ready, and the id of
    * the setup job that installs them ("" when they were stored before, or none are
-   * needed). See gpu_setup.js.
+   * needed). See gpu_setup.js. When no setup job can install them (`setup_failed`) and the
+   * lookup passed over setup jobs an earlier call may have waited for, an empty array
+   * with `setupFailed` set instead, for #submitReady's resends; it is never sent.
    */
   async #withPackages(body, packages, libs, image, signal) {
     const ps = gpuSetup.packageSet(body.image, packages, libs, { knownImage: image == null, arch: body.arch });
@@ -1021,16 +1080,23 @@ export class Client {
       throw new RangeError(`the cuda runtime has no Python, so it cannot take packages (${ps.packages.join(", ")}); use runtime "pytorch" or your own image`);
     }
     const project = String(body.project_id || (await this.defaultProjectId()));
-    let setup = "", skipped = [];
+    let setup = "", skipped = [], failed = null;
     if (!(await this.#artifactsReady(project, ps.artifacts))) {
       signal?.throwIfAborted(); // an aborted call submits no setup job either
-      ({ id: setup, skipped } = await this.#setupFor(gpuSetup.setupJob(ps, project), signal));
+      try {
+        ({ id: setup, skipped } = await this.#setupFor(gpuSetup.setupJob(ps, project), signal));
+      } catch (e) {
+        if (!(e instanceof PogoroError && e.code === "setup_failed" && e[PASSED_OVER]?.length)) throw e;
+        failed = e;
+        skipped = e[PASSED_OVER];
+      }
     }
-    const ready = [gpuSetup.addPackages(body, ps, project, setup || null), setup];
+    const ready = failed ? [] : [gpuSetup.addPackages(body, ps, project, setup || null), setup];
     // For #submitReady: the same job as an earlier call may have sent it, waiting for
     // another setup job or for none.
     Object.defineProperty(ready, "retryWithSetup", { value: (id) => gpuSetup.addPackages(body, ps, project, id) });
-    if (setup) {
+    if (failed) Object.defineProperty(ready, "setupFailed", { value: failed });
+    if (setup || failed) {
       Object.defineProperty(ready, "withoutSetup", { value: () => gpuSetup.addPackages(body, ps, project, null) });
       Object.defineProperty(ready, "skippedSetups", { value: skipped });
     } else {
@@ -1046,8 +1112,8 @@ export class Client {
   /**
    * `{ id, skipped }` of a setup job for the setup job body `body` (see #findSetup),
    * shared with the calls that need it now: each gets the shared lookup's answer or its
-   * error. A caller whose `signal` aborts leaves at once; the lookup goes on for the
-   * others, and may still submit its setup job.
+   * error. A caller whose `signal` aborts leaves at once; the lookup goes on (for the
+   * others, or for no one when it was the only caller) and may still submit its setup job.
    */
   async #setupFor(body, signal) {
     const name = setupIdempotencyKey(body);
@@ -1077,16 +1143,19 @@ export class Client {
    *
    * `replayOnly` (the reused-key resend): only an earlier setup job's id is wanted, a
    * succeeded one too; "" when none answers as a replay (a setup job this sends is left
-   * to run).
+   * to run). `skipped` then lists the dead replayed ones passed over on the way.
    *
-   * Returns `{ id, skipped }`: `skipped` lists the replayed setup jobs passed over because
-   * their packages are gone, which an earlier call's GPU job may have waited for.
+   * Returns `{ id, skipped }`: `skipped` lists the replayed setup jobs passed over (failed,
+   * cancelled or gone, or succeeded with their packages gone), any of which an earlier
+   * call's GPU job may have waited for; at most one per setup key. The `setup_failed` error
+   * carries them too (see #withPackages).
    */
   async #findSetup(body, { replayOnly = false, signal } = {}) {
     // The bytes sent are the canonical JSON the key is made from, the same in every SDK.
     const text = new JsonText(canonicalJson(body));
-    let last = "", gone = false;
-    const skipped = []; // replayed, succeeded, packages gone: an earlier call may wait for one
+    let last = "";
+    const count = { gone: 0, dead: 0, held: 0 }; // why each setup key gave no setup job
+    const skipped = []; // replayed and passed over: an earlier call may wait for one
     const none = { id: "", skipped };
     for (let n = 1; n <= SETUP_KEY_TRIES; n++) {
       let job;
@@ -1097,29 +1166,32 @@ export class Client {
         // A limit or a timeout (408, 429) says nothing about that, and is thrown.
         if (replayOnly && isRefusal(e) && !isKeyReused(e)) return none;
         if (!isKeyReused(e)) throw e;
+        count.held++;
         continue; // another body holds this key (none this SDK sends): the next key
       }
       if (!job.replayed) return replayOnly ? none : { id: job.id, skipped };
       const status = await this.#setupStatus(job.id);
-      gone = status === "succeeded";
-      if (gone && !replayOnly) {
+      if (status === "succeeded" && !replayOnly) {
         const names = (body.outputs ?? []).map((o) => o.artifact);
         if (await this.#artifactsReady(String(body.project_id), names)) return { id: job.id, skipped };
-        skipped.push(job.id);
+        count.gone++;
       } else if (status !== "dead") return { id: job.id, skipped };
+      else count.dead++;
+      // An earlier call's GPU job may wait for this one: sent before it died, or before its
+      // packages were deleted.
+      if (!skipped.includes(job.id)) skipped.push(job.id);
       last = job.id;
     }
     if (replayOnly) return none;
-    const msg = !last ? "the setup job that installs this GPU job's packages could not be submitted; try again later"
-      : gone ? `the setup jobs that install this GPU job's packages succeeded, but the packages they stored are gone, under all ${SETUP_KEY_TRIES} setup keys (the last was ${last}); try again once the keys expire (24 hours)`
-      : `the setup job that installs this GPU job's packages ended without installing them ${SETUP_KEY_TRIES} times (the last was ${last}; its output says why); try again later`;
-    throw new PogoroError(0, "setup_failed", msg, last ? { job_id: last } : {});
+    throw setupFailed(last, count, skipped);
   }
 
   /**
    * Setup job `id`'s status for a GPU job to wait on it: its status (queued, running,
-   * succeeded, ...), or "dead" when it failed, was cancelled, ended otherwise or is gone
-   * (a 404). The read is retried like any read; one that still fails is thrown, not guessed.
+   * succeeded, lost, preempted, ...), or "dead" when it failed, was cancelled, ended
+   * otherwise or is gone (a 404). Lost and preempted are not dead: the server queues
+   * those jobs again. The read is retried like any read; one that still fails is thrown,
+   * not guessed.
    */
   async #setupStatus(id) {
     let job;
@@ -1129,7 +1201,7 @@ export class Client {
       if (e instanceof PogoroError && e.status === 404) return "dead";
       throw e;
     }
-    return job.status === "succeeded" || !TERMINAL_STATUSES.has(job.status) ? job.status : "dead";
+    return job.status === "succeeded" || REQUEUED_STATUSES.has(job.status) || !TERMINAL_STATUSES.has(job.status) ? job.status : "dead";
   }
 
   /**
@@ -2073,7 +2145,7 @@ export function autoPlan(info, command, options, prepare) {
   const kw = { ...final, runtime: runRuntime, image, gpu: runGpu, defaultRuntime, emulateGpu: fallback };
   // A GPU job gets its packages from a setup job (see Client.run).
   let prepared = prepare(command, kw);
-  const gpuPackages = GPU_CLASSES.includes(prepared.options.class) ? pkgs : [];
+  const gpuPackages = isGpuClass(prepared.options.class) ? pkgs : [];
   if (pkgs.length && !gpuPackages.length) prepared = prepare(command, { ...kw, packages: pkgs });
   const body = { ...prepared.options, image: prepared.image, command: prepared.command };
   const timeoutS = Number(body.timeout_s) || 3600;
@@ -2430,7 +2502,7 @@ function checkTransferUrl(url, allowInsecure) {
  * `defaultEnabled` is the client's setting; `gpuEnabled` (per call) wins over it.
  */
 export function gpuMode(defaultEnabled, gpuEnabled, emulateGpu, gpu, options = {}) {
-  const namedGpu = (gpu != null && gpu !== false) || GPU_CLASSES.includes(options.jobClass || options.class);
+  const namedGpu = (gpu != null && gpu !== false) || isGpuClass(options.jobClass || options.class);
   if (emulateGpu) {
     if (namedGpu) throw new RangeError("emulateGpu runs on CPUs; leave out gpu and the GPU jobClass");
     return "cpu";
@@ -2599,6 +2671,38 @@ function cancelUntil(deadline) {
 /** A definite refusal (a 4xx that is not a timeout or a limit): the server stored nothing, and trying again does not change that. */
 function isRefusal(e) {
   return e instanceof PogoroError && e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429 && !NO_RETRY_CODES.has(e.code);
+}
+
+/**
+ * An `after` entry that is no job id (not a UUID), so the server refuses a body naming it
+ * when the key has no record (see #afterSetupFailed); never a job's real dependency.
+ */
+const NO_JOB_ID = "pgr-no-setup-job";
+
+/** Statuses the server queues a job again from: a setup job in one is still alive. */
+const REQUEUED_STATUSES = new Set(["lost", "preempted"]);
+
+// The setup jobs a lookup passed over, on its setup_failed error (see #withPackages).
+const PASSED_OVER = Symbol("pogoro.passedOverSetups");
+
+/**
+ * The setup_failed error after every setup key gave no setup job to wait for: `count` says
+ * why for each key (gone: succeeded, packages deleted since; dead: failed, cancelled or no
+ * longer known; held: another body holds the key). `skipped` goes with it, not enumerable.
+ */
+function setupFailed(last, { gone, dead, held }, skipped) {
+  const jobs = (k) => (k === 1 ? "1 setup job" : `${k} setup jobs`);
+  const why = [];
+  if (gone) why.push(`${jobs(gone)} succeeded, but the packages ${gone === 1 ? "it" : "they"} stored are gone`);
+  if (dead) why.push(`${jobs(dead)} ended without installing them (failed, cancelled or no longer known; a failed one's output says why)`);
+  if (held) why.push(`${held === 1 ? "1 key is" : `${held} keys are`} held by another body`);
+  const msg = !last
+    ? "the setup job that installs this GPU job's packages could not be submitted: another body holds every setup key; try again later"
+    : `no setup job can install this GPU job's packages under any of the ${SETUP_KEY_TRIES} setup keys: ${why.join("; ")} (the last was ${last}). ` +
+      "Change the package set to try again now, or try again once the setup keys expire (24 hours)";
+  const e = new PogoroError(0, "setup_failed", msg, last ? { job_id: last } : {});
+  Object.defineProperty(e, PASSED_OVER, { value: Object.freeze([...skipped]) });
+  return e;
 }
 
 function isKeyReused(e) {

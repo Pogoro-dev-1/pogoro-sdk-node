@@ -113,6 +113,8 @@ export interface Runtime {
 
 export const RUNTIMES: Readonly<Record<RuntimeId, Runtime>>;
 export const GPU_CLASSES: readonly ["gpu.s", "gpu.m", "gpu.l"];
+/** Whether a job class is a GPU class: every one starts with "gpu." (the server's classes can grow beyond GPU_CLASSES). */
+export function isGpuClass(jobClass: unknown): boolean;
 export function runtimeIds(): RuntimeId[];
 export function getRuntime(id: string): Runtime;
 export function shellQuote(s: string): string;

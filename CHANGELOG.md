@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.4.2 (2026-12-22)
+
+A patch release; the API changes only by addition. Main-job request bodies are
+byte for byte those of 0.4.1 for the same inputs (so a redelivery replays). The one
+change is for a `jobClass` that starts with `gpu.` but is not in `GPU_CLASSES`
+(below): calls 0.4.1 refused now send a body, and one it sent now throws.
+
+### Fixed
+
+- **A redelivery whose first setup job failed returns its first job.** A GPU job
+  with packages whose setup job failed (or was cancelled) is cancelled by the
+  server. Delivered again with the same `idempotencyKey`, 0.4.1 threw
+  `IdempotencyKeyReused`; 0.4.2 also resends the body waiting for each failed or
+  cancelled setup job the lookup passed over, so the redelivery returns the first
+  job (as the Python SDK 0.5.1 does). That holds whether the packages are missing
+  at the redelivery or were stored since by a later setup job. At most one resend
+  per setup key; the key has a record, so each resend only replays or is refused
+  as reused.
+- **Every setup key used up no longer hides your first job.** When all three setup
+  keys of a package set were passed over (`setup_failed`), a call with your own
+  `idempotencyKey` now looks for the job that key names before it throws: it sends
+  its body waiting for `pgr-no-setup-job`, which is no job id. A key with a record
+  answers `IdempotencyKeyReused`, and the usual resends follow (CPU fallback body
+  in auto mode, the body without a setup job, then one per passed-over setup job:
+  at most 6 job POSTs). A key with no record is refused for that `after`, which stores
+  nothing, and `setup_failed` is thrown as before. Calls without your own key are
+  unchanged.
+- **The `setup_failed` message describes every setup key**: how many setup jobs
+  ended without installing the packages, how many succeeded but lost them since,
+  and how many keys another body holds, then the last setup job's id (still
+  `details.job_id`). 0.4.1 described only the last one. The keys stay used until
+  they expire (24 hours); change the package set to try again sooner.
+- **A setup job that is lost or preempted is used.** The server queues those jobs
+  again, so a replayed setup job in either state is waited for like a queued one;
+  0.4.1 read them as dead and moved to the next setup key.
+- **Any class that starts with `gpu.` is a GPU class.** The coordinator's GPU classes
+  can grow; 0.4.1 knew only `gpu.s`, `gpu.m` and `gpu.l`. For such a `jobClass`
+  (say `"gpu.xl"`):
+  - with `packages`, it gets them from a setup job like any GPU job. 0.4.1 refused
+    the call on the `pytorch` runtime ("cannot install packages"), or with your own
+    image and `installer` built a body that installs them with pip when it starts,
+    which a GPU job (no network) cannot;
+  - with `gpuEnabled: true`, it runs as a GPU job on the `pytorch` runtime. 0.4.1
+    threw `RangeError` ("gpu asks for gpu.s but jobClass is ...");
+  - with `emulateGpu: true`, it throws `RangeError` ("emulateGpu runs on CPUs"),
+    as `gpu.s` does. 0.4.1 sent a CPU-sized body with that GPU class.
+  Without these options the body is the same as 0.4.1's.
+  `isGpuClass(jobClass)` is new and exported; `GPU_CLASSES` and the `gpu` option
+  (`true`, `"s"`, `"m"`, `"l"`) are unchanged.
+
+### Docs
+
+- A call aborted while its setup lookup is under way may still submit the setup
+  job, even when it is the only caller (it is left to run, as every setup job is).
+
 ## 0.4.1 (2026-12-20)
 
 ### Upgrading from 0.4.0
