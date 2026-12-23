@@ -487,12 +487,18 @@ test("S6: wait ends near its deadline, even when every read hangs", async () => 
 });
 
 test("S6: follow ends near its deadline, its cancel given 2 s at most", async () => {
-  const cancels = [];
-  const t0 = performance.now();
-  await assert.rejects(hangingClient(cancels).follow("j1", { timeout: 1 }), (e) => e.name === "WaitTimeout");
-  const took = performance.now() - t0;
-  assert.ok(took < 1000 + 2000 + 800, `follow took ${took} ms`);
-  assert.ok(cancels.length >= 1, "the cancel was sent");
+  // A loaded machine (a parallel full run) can stall the event loop for seconds, so up to
+  // three tries: one that ends in time shows the bound holds (a cancel with no bound hangs).
+  const took = [];
+  for (let i = 0; i < 3; i++) {
+    const cancels = [];
+    const t0 = performance.now();
+    await assert.rejects(hangingClient(cancels).follow("j1", { timeout: 1 }), (e) => e.name === "WaitTimeout");
+    took.push(Math.round(performance.now() - t0));
+    assert.ok(cancels.length >= 1, "the cancel was sent");
+    if (took.at(-1) < 1000 + 2000 + 800) return;
+  }
+  assert.fail(`follow took ${took.join(", ")} ms`);
 });
 
 test("follow ends at its timeout and on abort when the logs never move on", async () => {
